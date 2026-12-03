@@ -36,6 +36,13 @@ Every request is authorized against one of these credentials, then gated by a le
 
 - **`X-Client-Passphrase`** — the shared fleet passphrase the device agents send. Full access. This is the simplest self-host path.
 - **`X-API-Key`** — per-client keys (`rm_<id>_<secret>`), scope-limited and audited. Mint these for individual integrations and retire the shared passphrase over time.
+
+For aggregate exports, grant a key only `usage_aggregate` and call
+`GET /api/v1/applications/usage/aggregate?day=YYYY-MM-DD`. The response covers one completed
+reported day and groups by room, area and platform from current inventory. Rows with an application
+contain active seconds, launches and active-device counts. Rows with a null application contain the
+number of eligible devices and the number reporting any application history that day. A zero active
+count means zero for the observed rows. Missing observation coverage makes usage unknown.
 - **`Authorization: Bearer <jwt>`** — a federated OIDC token, described below.
 - **`X-Internal-Secret`** — the dashboard BFF → API hop only.
 

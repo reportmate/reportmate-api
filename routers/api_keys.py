@@ -32,7 +32,7 @@ class CreateApiKey(BaseModel):
     )
     scopes: List[str] = Field(
         default_factory=lambda: ["read"],
-        description="Subset of read/ingest/admin",
+        description="Subset of read/ingest/admin/usage_aggregate",
     )
 
 

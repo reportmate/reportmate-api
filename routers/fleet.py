@@ -2,7 +2,7 @@
 
 import json
 import time as _time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -19,6 +19,7 @@ from dependencies import (
 from routers.inventory_state import fetch_inventory_states, is_stored, normalize_serial
 
 router = APIRouter(tags=["fleet"])
+AGGREGATE_USAGE_ROW_LIMIT = 20_000
 
 # Well-known Windows service principals. Matched on the portion after the
 # domain separator so the localized authority names (NT-AUTORITAET, AUTORITE NT)
@@ -366,6 +367,41 @@ def fold_installed_devices(rows, picked_by_lower: Dict[str, str]) -> Dict[str, s
             key = canonicalize_app_name(raw) or raw
         folded.setdefault(key.lower(), set()).update(serials or [])
     return folded
+
+
+@router.get("/applications/usage/aggregate", dependencies=[Depends(verify_authentication)])
+def get_aggregate_application_usage(
+    response: Response,
+    day: date = Query(..., description="One completed date as recorded by reporting devices"),
+):
+    """Report usage and device coverage by room, area and platform, without identities.
+
+    The location dimensions describe current inventory. They do not reconstruct historical
+    device assignments. A device is observed if it sent any application history on the day.
+    """
+    today = datetime.now(timezone.utc).date()
+    if not today - timedelta(days=548) <= day < today:
+        raise HTTPException(422, "Choose a completed day within the last 548 days")
+    connection = get_db_connection()
+    try:
+        cursor = connection.cursor()
+        cursor.execute(
+            load_sql("devices/application_usage_aggregate"),
+            (day, AGGREGATE_USAGE_ROW_LIMIT + 1),
+        )
+        columns = [column[0] for column in cursor.description]
+        rows = cursor.fetchall()
+    finally:
+        connection.close()
+    if len(rows) > AGGREGATE_USAGE_ROW_LIMIT:
+        raise HTTPException(503, "The day exceeds the aggregate row budget")
+    response.headers["Cache-Control"] = "private, no-store"
+    return {
+        "version": 1,
+        "day": day,
+        "locationBasis": "current_inventory",
+        "rows": [dict(zip(columns, row, strict=True)) for row in rows],
+    }
 
 
 @router.get("/applications/usage", dependencies=[Depends(verify_authentication)], tags=["fleet"])

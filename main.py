@@ -258,7 +258,7 @@ def custom_openapi():
             "in": "header",
             "name": "X-API-Key",
             "description": "Per-client scoped API key (`rm_<id>_<secret>`), "
-            "carrying read / ingest / admin scopes. Preferred.",
+            "carrying read / ingest / admin / usage_aggregate scopes. Preferred.",
         },
         "ClientPassphrase": {
             "type": "apiKey",
