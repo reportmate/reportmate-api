@@ -60,6 +60,9 @@ def test_hash_secret_is_deterministic_sha256():
     "method,path,expected",
     [
         ("GET", "/api/v1/hardware", "read"),
+        ("GET", "/api/v1/applications/usage/aggregate", "usage_aggregate"),
+        ("GET", "/api/v1/applications/usage/aggregate/", "usage_aggregate"),
+        ("GET", "/api/v1/applications/usage", "read"),
         ("HEAD", "/api/v1/devices", "read"),
         ("POST", "/api/v1/events", "ingest"),
         ("DELETE", "/api/v1/device/X", "admin"),

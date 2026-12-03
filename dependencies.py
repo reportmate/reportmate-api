@@ -393,13 +393,14 @@ def assert_auth_enabled_for_prod() -> None:
 #   read   -- fleet/device GETs
 #   ingest -- POST telemetry (events, device upsert)
 #   admin  -- mutations, deletes, and admin endpoints
+#   usage_aggregate -- anonymous fleet usage for one reported day
 #
 # Legacy credentials (shared passphrase, internal secret, managed identity)
 # are granted ALL scopes for backward compatibility, so nothing in the fleet
 # breaks. Only per-client API keys are scope-limited; migrate callers onto
 # scoped keys over time, then retire the shared passphrase.
 
-ALL_SCOPES = ("read", "ingest", "admin")
+ALL_SCOPES = ("read", "ingest", "admin", "usage_aggregate")
 API_KEY_PREFIX = "rm"
 
 
@@ -407,6 +408,8 @@ def _required_scope(method: str, path: str) -> str:
     """Map an HTTP request to the scope it requires."""
     if "/admin" in path:
         return "admin"
+    if method in ("GET", "HEAD") and path.rstrip("/") == "/api/v1/applications/usage/aggregate":
+        return "usage_aggregate"
     if method in ("GET", "HEAD", "OPTIONS"):
         return "read"
     if method == "POST":
