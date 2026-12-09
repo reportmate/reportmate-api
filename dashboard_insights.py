@@ -557,7 +557,7 @@ def card_management_tools(run: Runner, scope: InsightsScope) -> Dict[str, Any]:
     since = window_start_hour()
     return shape_management_tools(
         run("management_tool_errors", since_hour=since),
-        run("management_tool_messages", since_hour=since, limit=200),
+        run("management_tool_messages", since_hour=since, limit=200, messages_key="errors"),
     )
 
 
@@ -1499,7 +1499,7 @@ def _window_hours(hours: int, now: Optional[datetime] = None) -> List[str]:
 
 def shape_management_logs(tool_rows, trend_rows, messages, device_rows, *, hours: int, platform: str,
                           tool: Optional[str], level: Optional[str], message: Optional[str],
-                          now: Optional[datetime] = None) -> Dict[str, Any]:
+                          now: Optional[datetime] = None, message_level: str = "error") -> Dict[str, Any]:
     window = _window_hours(hours, now)
     tools: Dict[Any, Dict[str, Any]] = {}
     product_of: Dict[Any, Any] = {}
@@ -1545,8 +1545,9 @@ def shape_management_logs(tool_rows, trend_rows, messages, device_rows, *, hours
         names = sorted({tool_product(g["tool"], p) for p in platforms}) if platforms else [tool_product(g["tool"], None)]
         msgs.append({
             "id": g["id"], "message": g["message"], "tool": g["tool"], "name": " / ".join(names),
+            "level": message_level,
             "devices": g["devices"], "lines": g["lines"], "lastAt": _hour_iso(g["last"]),
-            "link": _tool_link(g["tool"], "error", single, message=g["id"], hours=hours),
+            "link": _tool_link(g["tool"], message_level, single, message=g["id"], hours=hours),
         })
 
     devices = [
@@ -1573,7 +1574,11 @@ def shape_management_logs(tool_rows, trend_rows, messages, device_rows, *, hours
 def _management_logs(run: Runner, *, hours: int, platform: str, tool: Optional[str], level: Optional[str],
                      message: Optional[str]) -> Dict[str, Any]:
     since = window_start_hour(hours=hours)
-    stored = run("management_tool_messages", since_hour=since, limit=5000)
+    # The message list follows the level: warning messages for level=warning,
+    # error messages otherwise. Device rows for a message use the same list.
+    message_level = "warning" if level == "warning" else "error"
+    messages_key = "warnings" if message_level == "warning" else "errors"
+    stored = run("management_tool_messages", since_hour=since, limit=5000, messages_key=messages_key)
     grouped = group_tool_messages(stored)
     if tool:
         grouped = [g for g in grouped if g["tool"] == tool]
@@ -1585,10 +1590,12 @@ def _management_logs(run: Runner, *, hours: int, platform: str, tool: Optional[s
         device_rows: List[Dict[str, Any]] = []
     else:
         device_rows = run("management_logs_devices", since_hour=since, tool=tool,
-                          level="error" if message else level, messages=texts, limit=LOGS_REPORT_DEVICES)
+                          level=message_level if message else level, messages=texts,
+                          messages_key=messages_key, limit=LOGS_REPORT_DEVICES)
     return shape_management_logs(
         run("management_logs_tools", since_hour=since), run("management_logs_trend", since_hour=since),
         grouped, device_rows, hours=hours, platform=platform, tool=tool, level=level, message=message,
+        message_level=message_level,
     )
 
 

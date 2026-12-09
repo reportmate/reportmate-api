@@ -417,8 +417,9 @@ async def get_management_logs_fleet(
     - ``tools[]``: ``{tool, name, platform, devices, devicesWithErrors,
       devicesWithWarnings, errorLines, warningLines, lastAt, trend[{hour,
       errors, warnings}], link, warningsLink}``, one trend point per UTC hour.
-    - ``messages[]``: ``{id, message, tool, name, devices, lines, lastAt,
-      link}``, normalised error messages, most devices first (top 50).
+    - ``messages[]``: ``{id, message, tool, name, level, devices, lines,
+      lastAt, link}``, normalised messages, most devices first (top 50):
+      warning messages when ``level`` is ``warning``, error messages otherwise.
     - ``devices[]``: ``{serialNumber, deviceName, platform, tool, name, errors,
       warnings, lastAt, link}``, one row per device and tool with lines in the
       window, narrowed by ``tool``, ``level`` and ``message`` (up to 1000).

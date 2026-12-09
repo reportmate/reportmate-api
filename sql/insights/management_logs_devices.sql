@@ -1,12 +1,13 @@
 -- Fleet Management Tools Logs report, devices: one row per device and tool
 -- with error or warning lines in the window. Optional filters: one tool, a
--- level (rows with that level only), and a set of stored error messages (rows
--- whose root logged one of them in the window).
+-- level (rows with that level only), and a set of stored messages from the
+-- %(messages_key)s list, errors or warnings (rows whose root logged one of them
+-- in the window).
 WITH fleet AS (/*FLEET*/),
 roots AS (/*MANAGEMENT_ROOTS*/),
 counted AS (
     SELECT r.serial, r.id, r.platform, r.device_name, r.tool, w.errors, w.warnings, w.last_hour,
-           r.s->'errors' AS messages
+           r.s->%(messages_key)s AS messages
     FROM roots r
     CROSS JOIN LATERAL (
         SELECT COALESCE(SUM(c.e), 0) AS errors, COALESCE(SUM(c.w), 0) AS warnings,
