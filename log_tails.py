@@ -372,7 +372,9 @@ def stitch_cmtrace(lines: List[str]) -> List[str]:
 # It takes that record's level unless it carries its own level word, written in
 # capitals the way loggers write them. Matching case-insensitively here would
 # read "error: <nil>" or "Microsoft Error Reporting" in an info line as errors.
-_OWN_LEVEL_RE = re.compile(r'\b(ERROR|ERR|FAULT|CRITICAL|FATAL|WARN|WARNING|WRN)\b|type="[23]"|\| [EW] \|')
+_OWN_LEVEL_RE = re.compile(
+    r'\b(ERROR|ERR|FAULT|CRITICAL|FATAL|WARN|WARNING|WRN|INFO|DEBUG|NOTICE|TRACE|VERBOSE)\b'
+    r'|type="[123]"|\| [EWID] \|')
 
 
 def _hour(when: Optional[datetime]) -> Optional[str]:

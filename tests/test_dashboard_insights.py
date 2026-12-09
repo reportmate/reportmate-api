@@ -546,6 +546,20 @@ def test_summarize_root_continuation_lines_take_their_record_level():
     assert not any("<nil>" in m or "Error Reporting" in m or "frame" in m for m in messages)
 
 
+def test_continuation_line_with_its_own_info_level_is_not_a_warning():
+    from log_tails import summarize_root
+
+    root = {"tool": "bootstrap", "newestModified": "2026-10-22T15:00:00Z", "tails": [
+        {"file": "bootstrap.log", "lines": [
+            "[2026-10-22 13:01:00] WARN  script output follows",
+            "[OUTPUT] enroll.sh: 2026-10-22 13:01:01 - INFO - Starting enrollment",
+            "  still part of the warning",
+        ]},
+    ]}
+    summary = summarize_root(root)
+    assert not any("Starting enrollment" in e["m"] for e in summary["warnings"])
+
+
 def test_summarize_root_keeps_warning_messages():
     from log_tails import summarize_root
 
