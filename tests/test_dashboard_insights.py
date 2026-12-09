@@ -523,6 +523,29 @@ def test_summarize_root_counts_hours_messages_and_is_deterministic():
     assert module["logs"]["roots"][0]["levelSummary"] == summary
 
 
+def test_summarize_root_continuation_lines_take_their_record_level():
+    from log_tails import summarize_root
+
+    root = {"tool": "installs", "newestModified": "2026-10-22T15:00:00Z", "tails": [
+        {"file": "install.log", "lines": [
+            "[2026-10-22 13:01:00] DEBUG  Check script output stdout: line one",
+            "No stale folders found. stderr:  error: <nil>",
+            "[2026-10-22 13:02:00] INFO  App terminated: Microsoft Error Reporting",
+            "  at frame error handler",
+            "[2026-10-22 13:03:00] ERROR  install failed",
+            "  detail: exit code 1",
+            "[2026-10-22 13:04:00] INFO  next step",
+            "continuation that says FATAL in capitals",
+        ]},
+        {"file": "plain.log", "lines": ["undated error: no record above it"]},
+    ]}
+    summary = summarize_root(root)
+    assert summary["hours"]["2026-10-22T13"] == [1, 0]
+    assert summary["hours"]["2026-10-22T15"] == [3, 0]
+    messages = {e["m"] for e in summary["errors"]}
+    assert not any("<nil>" in m or "Error Reporting" in m or "frame" in m for m in messages)
+
+
 # ── Endpoints and cache ─────────────────────────────────────────
 
 
