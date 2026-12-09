@@ -546,6 +546,45 @@ def test_summarize_root_continuation_lines_take_their_record_level():
     assert not any("<nil>" in m or "Error Reporting" in m or "frame" in m for m in messages)
 
 
+def test_summarize_root_keeps_warning_messages():
+    from log_tails import summarize_root
+
+    root = {"tool": "state", "newestModified": "2026-10-22T15:00:00Z", "tails": [
+        {"file": "outset.log", "lines": [
+            "[2026-10-22 13:01:00] WARN  script skipped: not signed",
+            "[2026-10-22 13:02:00] WARN  script skipped: not signed",
+            "[2026-10-22 13:03:00] ERROR  script failed",
+        ]},
+    ]}
+    summary = summarize_root(root)
+    assert [e["m"] for e in summary["errors"]] == ["script failed"]
+    assert summary["warnings"] == [{"m": "script skipped: not signed", "n": 2, "last": "2026-10-22T13"}]
+
+
+def test_management_logs_reads_the_levels_message_list():
+    import dashboard_insights as di
+
+    calls = []
+
+    def run(name, **params):
+        calls.append((name, params))
+        if name == "management_tool_messages":
+            return [{"message": "script skipped", "tool": "state", "platforms": ["macOS"],
+                     "devices": 3, "lines": 4, "sample_serial": "S1", "last_hour": "2026-10-22T13"}]
+        return []
+
+    report = di._management_logs(run, hours=24, platform="all", tool=None, level="warning", message=None)
+    keys = {name: p.get("messages_key") for name, p in calls if "messages_key" in p}
+    assert keys == {"management_tool_messages": "warnings", "management_logs_devices": "warnings"}
+    msg = report["messages"][0]
+    assert msg["level"] == "warning" and msg["link"]["params"]["level"] == "warning"
+
+    calls.clear()
+    report = di._management_logs(run, hours=24, platform="all", tool=None, level=None, message=None)
+    assert dict((n, p.get("messages_key")) for n, p in calls if "messages_key" in p)["management_tool_messages"] == "errors"
+    assert report["messages"][0]["level"] == "error"
+
+
 # ── Endpoints and cache ─────────────────────────────────────────
 
 

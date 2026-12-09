@@ -385,6 +385,7 @@ def summarize_root(root: Dict[str, Any]) -> Dict[str, Any]:
     hours: Dict[str, List[int]] = {}
     undated = [0, 0]
     messages: Dict[str, List[Any]] = {}
+    warning_messages: Dict[str, List[Any]] = {}
     tails = root.get("tails") if isinstance(root.get("tails"), list) else []
     for tail in tails:
         if not isinstance(tail, dict) or not isinstance(tail.get("lines"), list):
@@ -410,19 +411,22 @@ def summarize_root(root: Dict[str, Any]) -> Dict[str, Any]:
                 undated[slot] += 1
                 continue
             hours.setdefault(hour, [0, 0])[slot] += 1
-            if level == "error":
-                key = normalize_message(line)
-                entry = messages.setdefault(key, [0, hour])
-                entry[0] += 1
-                if hour > entry[1]:
-                    entry[1] = hour
+            key = normalize_message(line)
+            entry = (messages if level == "error" else warning_messages).setdefault(key, [0, hour])
+            entry[0] += 1
+            if hour > entry[1]:
+                entry[1] = hour
     kept_hours = dict(sorted(hours.items())[-SUMMARY_MAX_HOURS:])
-    top = sorted(messages.items(), key=lambda kv: (-kv[1][0], kv[0]))[:SUMMARY_MAX_MESSAGES]
+    def top(found: Dict[str, List[Any]]) -> List[Dict[str, Any]]:
+        ranked = sorted(found.items(), key=lambda kv: (-kv[1][0], kv[0]))[:SUMMARY_MAX_MESSAGES]
+        return [{"m": m, "n": n, "last": last} for m, (n, last) in ranked]
+
     return {
         "v": SUMMARY_VERSION,
         "hours": kept_hours,
         "undated": undated,
-        "errors": [{"m": m, "n": n, "last": last} for m, (n, last) in top],
+        "errors": top(messages),
+        "warnings": top(warning_messages),
     }
 
 
