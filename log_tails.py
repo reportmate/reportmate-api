@@ -94,9 +94,15 @@ _STAMPED_RE = re.compile(r'^\[[^\]]+\]\s+\[?(DEBUG|INFO|WARN|WARNING|ERROR|FATAL
 # installation-check JavaScript in Apple's own catalog distributions on every
 # scan, logging each script exception. Neither says anything about a managed
 # install, and together they were most of every Mac's install.log errors.
+# The same list holds other lines whose only "error" is a name or an empty value.
 _NOT_A_FAULT_RE = re.compile(
     r'SUMacControllerErrorScanNoUpdateFound'
-    r'|Package Authoring: error running installation-check script')
+    r'|Package Authoring: error running installation-check script'
+    # An app named for error reporting: Microsoft's crash reporter appears in
+    # app usage and launch events by name and bundle id.
+    r'|Microsoft Error Reporting|com\.microsoft\.errorreporting'
+    # A Go program printing an empty error value.
+    r'|\berror: <nil>')
 
 
 def classify_line(line: str) -> str:
