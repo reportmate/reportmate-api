@@ -1015,3 +1015,12 @@ def test_softwareupdate_lines_that_report_no_fault_are_info():
         assert parse_line(line)[1] == "info"
     real = "2026-12-09 18:25:02-07 Lab-02 package_script_service[1207]: ./postinstall: Load failed: 5: Input/output error"
     assert parse_line(real)[1] == "error"
+
+
+def test_error_in_a_name_or_empty_value_is_not_a_fault():
+    from log_tails import classify_line
+
+    assert classify_line('["event": launch, "app_dict": { "bundle_id" = "com.microsoft.errorreporting"; path = "/x/Microsoft Error Reporting.app" }]') == "info"
+    assert classify_line("com.reportmate.appusage: [Watcher] App terminated: Microsoft Error Reporting (PID: 12)") == "info"
+    assert classify_line("No stale staging folders found. stderr: error: <nil>") == "info"
+    assert classify_line("Download error -1001: The request timed out.") == "error"
