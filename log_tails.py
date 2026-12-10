@@ -100,6 +100,9 @@ _NOT_A_FAULT_RE = re.compile(
     # Another update client (MDM, System Settings) took over the session; the
     # scan carries on there, so nothing failed.
     r'|SUMacControllerErrorAccessLost'
+    # The other side of the same hand-off: this client asked for the session
+    # while another held it.
+    r'|SUMacControllerErrorAccessRequestDenied'
     r'|Package Authoring: error running installation-check script'
     # An app named for error reporting: Microsoft's crash reporter appears in
     # app usage and launch events by name and bundle id.
