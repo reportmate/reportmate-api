@@ -1001,3 +1001,17 @@ def test_normalize_message_drops_the_syslog_host():
     b = normalize_message("2026-12-09 11:30:44-08 ContStudies-Lab-03 softwareupdated[98]: Error scanning: no update")
     assert a == b
     assert "Library" not in a and a.startswith("softwareupdated")
+
+
+def test_softwareupdate_lines_that_report_no_fault_are_info():
+    from log_tails import parse_line
+
+    quiet = [
+        "2026-12-09 18:37:52-07 Lab-02 softwareupdated[391]: SUOSUServiceDaemon: Error scanning: Error Domain=SUMacControllerError Code=8 \"[SUMacControllerErrorScanNoUpdateFound=8] scan found nothing\"",
+        "2026-12-09 18:37:52-07 Lab-02 softwareupdated[391]: majorError: Error Domain=SUMacControllerError Code=8 \"[SUMacControllerErrorScanNoUpdateFound=8] scan\"",
+        "2026-12-09 18:37:52-07 Lab-02 softwareupdated[391]: Package Authoring: error running installation-check script: TypeError: null is not an object",
+    ]
+    for line in quiet:
+        assert parse_line(line)[1] == "info"
+    real = "2026-12-09 18:25:02-07 Lab-02 package_script_service[1207]: ./postinstall: Load failed: 5: Input/output error"
+    assert parse_line(real)[1] == "error"

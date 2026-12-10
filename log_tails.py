@@ -88,6 +88,17 @@ _SQL_PATTERNS = {
 _STAMPED_RE = re.compile(r'^\[[^\]]+\]\s+\[?(DEBUG|INFO|WARN|WARNING|ERROR|FATAL|CRITICAL)\]?\b', re.IGNORECASE)
 
 
+# Lines macOS writes with "error" in them that report no fault: softwareupdated
+# names a scan that found nothing "ScanNoUpdateFound" (logged three times, as
+# majorError, minorError and "Error scanning"), and it evaluates the
+# installation-check JavaScript in Apple's own catalog distributions on every
+# scan, logging each script exception. Neither says anything about a managed
+# install, and together they were most of every Mac's install.log errors.
+_NOT_A_FAULT_RE = re.compile(
+    r'SUMacControllerErrorScanNoUpdateFound'
+    r'|Package Authoring: error running installation-check script')
+
+
 def classify_line(line: str) -> str:
     """Return ``error``, ``warning``, ``debug`` or ``info`` for one log line.
 
@@ -104,6 +115,8 @@ def classify_line(line: str) -> str:
             return "warning"
         if token == "DEBUG":
             return "debug"
+        return "info"
+    if _NOT_A_FAULT_RE.search(line):
         return "info"
     if _ERROR_RE.search(line):
         return "error"
