@@ -1024,3 +1024,11 @@ def test_error_in_a_name_or_empty_value_is_not_a_fault():
     assert classify_line("com.reportmate.appusage: [Watcher] App terminated: Microsoft Error Reporting (PID: 12)") == "info"
     assert classify_line("No stale staging folders found. stderr: error: <nil>") == "info"
     assert classify_line("Download error -1001: The request timed out.") == "error"
+
+
+def test_softwareupdate_access_lost_is_info():
+    from log_tails import classify_line
+
+    line = ('2026-12-09 10:01:02-08 host softwareupdated[812]: majorError: Error Domain=SUMacControllerError '
+            'Code=7 "[SUMacControllerErrorAccessLost=7] Access control was lost to another client"')
+    assert classify_line(line) == "info"

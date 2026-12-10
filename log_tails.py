@@ -97,6 +97,9 @@ _STAMPED_RE = re.compile(r'^\[[^\]]+\]\s+\[?(DEBUG|INFO|WARN|WARNING|ERROR|FATAL
 # The same list holds other lines whose only "error" is a name or an empty value.
 _NOT_A_FAULT_RE = re.compile(
     r'SUMacControllerErrorScanNoUpdateFound'
+    # Another update client (MDM, System Settings) took over the session; the
+    # scan carries on there, so nothing failed.
+    r'|SUMacControllerErrorAccessLost'
     r'|Package Authoring: error running installation-check script'
     # An app named for error reporting: Microsoft's crash reporter appears in
     # app usage and launch events by name and bundle id.
