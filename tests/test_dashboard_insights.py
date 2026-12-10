@@ -1032,3 +1032,11 @@ def test_softwareupdate_access_lost_is_info():
     line = ('2026-12-09 10:01:02-08 host softwareupdated[812]: majorError: Error Domain=SUMacControllerError '
             'Code=7 "[SUMacControllerErrorAccessLost=7] Access control was lost to another client"')
     assert classify_line(line) == "info"
+
+
+def test_softwareupdate_access_request_denied_is_info():
+    from log_tails import classify_line
+
+    line = ('softwareupdated[812]: SUOSUServiceDaemon: Error scanning: Error Domain=SUMacControllerError '
+            'Code=8 "[SUMacControllerErrorAccessRequestDenied=8] Access request was denied"')
+    assert classify_line(line) == "info"
