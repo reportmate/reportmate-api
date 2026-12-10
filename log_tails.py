@@ -190,6 +190,11 @@ def strip_message_prefix(text: str) -> str:
     return text.strip()
 
 
+# The host field of a syslog line ("Lab-07 softwareupdated[412]: ..."): the
+# same message from every Mac would otherwise count once per hostname.
+_SYSLOG_HOST = re.compile(r'^(?:[+-]\d{2,4}\s+)?\S+\s+(?=[\w.\-]+\[\d+\]:\s)')
+
+
 def normalize_message(line: str, width: int = 160) -> str:
     """Collapse a log line to its message shape so the same fault on many
     devices counts once: the leading stamp and level, CMTrace and daemon
@@ -215,7 +220,7 @@ def normalize_message(line: str, width: int = 160) -> str:
     else:
         text = _DAEMON.sub("", text)
     text = _LEADING_STAMP.sub("", text)
-    text = strip_message_prefix(text)
+    text = _SYSLOG_HOST.sub("", strip_message_prefix(text))
     for pattern, replacement in _NOISE:
         text = pattern.sub(replacement, text)
     return strip_message_prefix(text.strip())[:width]

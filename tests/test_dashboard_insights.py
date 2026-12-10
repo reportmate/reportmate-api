@@ -992,3 +992,12 @@ def test_zero_rows_are_left_out_of_breakdowns():
 
     health = di.shape_install_health({"munki_devices": 3, "cimian_devices": 0}, [], {}, [])
     assert [a["agent"] for a in health["byAgent"]] == ["munki"]
+
+
+def test_normalize_message_drops_the_syslog_host():
+    from log_tails import normalize_message
+
+    a = normalize_message("2026-12-09 10:00:01-08 Library-07 softwareupdated[412]: Error scanning: no update")
+    b = normalize_message("2026-12-09 11:30:44-08 ContStudies-Lab-03 softwareupdated[98]: Error scanning: no update")
+    assert a == b
+    assert "Library" not in a and a.startswith("softwareupdated")
