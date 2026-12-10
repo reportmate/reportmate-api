@@ -369,6 +369,8 @@ def stitch_cmtrace(lines: List[str]) -> List[str]:
 
 # An undated line that follows a dated one is a continuation of it: the rest of
 # a multi-line message, such as script output written inside one DEBUG record.
+# It takes that record's time, never the file's modification time, so a
+# months-old record does not reappear as current whenever the file is written.
 # It takes that record's level unless it carries its own level word, written in
 # capitals the way loggers write them. Matching case-insensitively here would
 # read "error: <nil>" or "Microsoft Error Reporting" in an info line as errors.
@@ -398,13 +400,18 @@ def summarize_root(root: Dict[str, Any]) -> Dict[str, Any]:
         jsonl = name.endswith(".jsonl")
         lines = [l for l in tail["lines"] if isinstance(l, str)]
         record_level: Optional[str] = None
+        record_when: Optional[datetime] = None
         for line in (lines if jsonl else stitch_cmtrace(lines)):
+            if not line.strip():
+                continue
             when, level = parse_line(line, jsonl)
             if not jsonl:
                 if when is not None:
-                    record_level = level
-                elif record_level is not None and not _OWN_LEVEL_RE.search(line):
-                    level = record_level
+                    record_level, record_when = level, when
+                else:
+                    when = record_when
+                    if record_level is not None and not _OWN_LEVEL_RE.search(line):
+                        level = record_level
             if level not in ("error", "warning"):
                 continue
             slot = 0 if level == "error" else 1

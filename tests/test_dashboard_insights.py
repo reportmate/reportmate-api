@@ -511,7 +511,7 @@ def test_summarize_root_counts_hours_messages_and_is_deterministic():
         {"file": "state.json", "lines": ["{\"error\": \"ignored\"}"]},
     ]}
     summary = summarize_root(root)
-    assert summary["hours"] == {"2026-10-22T13": [2, 0], "2026-10-22T14": [0, 1], "2026-10-22T15": [1, 0]}
+    assert summary["hours"] == {"2026-10-22T13": [2, 0], "2026-10-22T14": [1, 1]}
     assert summary["undated"] == [0, 0]
     top = summary["errors"][0]
     assert top["n"] == 2 and top["last"] == "2026-10-22T13"
@@ -540,10 +540,27 @@ def test_summarize_root_continuation_lines_take_their_record_level():
         {"file": "plain.log", "lines": ["undated error: no record above it"]},
     ]}
     summary = summarize_root(root)
-    assert summary["hours"]["2026-10-22T13"] == [1, 0]
-    assert summary["hours"]["2026-10-22T15"] == [3, 0]
+    assert summary["hours"]["2026-10-22T13"] == [3, 0]
+    assert summary["hours"]["2026-10-22T15"] == [1, 0]
     messages = {e["m"] for e in summary["errors"]}
     assert not any("<nil>" in m or "Error Reporting" in m or "frame" in m for m in messages)
+
+
+def test_continuation_lines_keep_their_record_time_not_the_file_time():
+    from log_tails import summarize_root
+
+    root = {"tool": "state", "newestModified": "2026-12-07T15:20:00Z", "tails": [
+        {"file": "outset.log", "lines": [
+            "[2026-09-03 12:41:45] ERROR security: SecKeychainSearchCopyNext: The specified item could not be found",
+            "security: SecKeychainSearchCopyNext: The specified item could not be found",
+            "",
+            "[2026-12-07 15:20:13] INFO  Processing scheduled runs for login window",
+        ]},
+    ]}
+    summary = summarize_root(root)
+    assert summary["hours"] == {"2026-09-03T12": [2, 0]}
+    assert all(e["last"] == "2026-09-03T12" for e in summary["errors"])
+    assert all(e["m"] for e in summary["errors"])
 
 
 def test_continuation_line_with_its_own_info_level_is_not_a_warning():
