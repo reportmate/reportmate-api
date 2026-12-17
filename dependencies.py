@@ -394,13 +394,18 @@ def assert_auth_enabled_for_prod() -> None:
 #   ingest -- POST telemetry (events, device upsert)
 #   admin  -- mutations, deletes, and admin endpoints
 #   usage_aggregate -- anonymous fleet usage for one reported day
+#   inventory_export -- the fleet-wide module lists, read-only, for a data
+#                       export. On those lists it sees exactly what read
+#                       sees, including install sessions and event
+#                       messages; it never reaches per-device endpoints,
+#                       event payloads, admin or writes
 #
 # Legacy credentials (shared passphrase, internal secret, managed identity)
 # are granted ALL scopes for backward compatibility, so nothing in the fleet
 # breaks. Only per-client API keys are scope-limited; migrate callers onto
 # scoped keys over time, then retire the shared passphrase.
 
-ALL_SCOPES = ("read", "ingest", "admin", "usage_aggregate")
+ALL_SCOPES = ("read", "ingest", "admin", "usage_aggregate", "inventory_export")
 API_KEY_PREFIX = "rm"
 
 
@@ -417,10 +422,42 @@ def _required_scope(method: str, path: str) -> str:
     return "admin"  # PUT, PATCH, DELETE
 
 
+# The fleet-wide lists a bulk inventory export pages through. A read key keeps
+# them; an inventory_export key gets these and nothing else. /events here is the
+# list only: /events/{id}/payload and /events/failures stay read.
+INVENTORY_EXPORT_PATHS = frozenset({
+    "/api/v1/hardware",
+    "/api/v1/system",
+    "/api/v1/network",
+    "/api/v1/security",
+    "/api/v1/management",
+    "/api/v1/inventory",
+    "/api/v1/peripherals",
+    "/api/v1/identity",
+    "/api/v1/installs/full",
+    "/api/v1/applications",
+    "/api/v1/events",
+})
+
+
+def _accepted_scopes(method: str, path: str) -> tuple:
+    """Every scope that satisfies a request: the required one, plus
+    inventory_export on the export lists."""
+    required = _required_scope(method, path)
+    if (
+        required == "read"
+        and method in ("GET", "HEAD")
+        and path.rstrip("/") in INVENTORY_EXPORT_PATHS
+    ):
+        return (required, "inventory_export")
+    return (required,)
+
+
 def _enforce_scope(request: Request, scopes) -> None:
     """Raise 403 if the authenticated principal lacks the required scope."""
-    required = _required_scope(request.method, request.url.path)
-    if required not in (scopes or []):
+    accepted = _accepted_scopes(request.method, request.url.path)
+    required = accepted[0]
+    if not any(s in (scopes or []) for s in accepted):
         raise HTTPException(
             status_code=403,
             detail=f"This credential lacks the required '{required}' scope.",
