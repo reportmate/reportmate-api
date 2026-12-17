@@ -59,7 +59,7 @@ reported 23.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 #: The field ingest stamps on every item, so no consumer has to re-derive it.
 STATE_FIELD = "reportmateStatus"
@@ -345,6 +345,12 @@ _CATALOG_HTTP_RE = re.compile(
     r"^could not retrieve catalog (\S+?)(?:\.yaml|\.plist)? from server\. http error",
     re.IGNORECASE,
 )
+# The same catalog named by the reasoned line, when a client still sends it.
+_REASONED_CATALOG_RE = re.compile(
+    r"^could not retrieve catalog (\S+?)(?:\.yaml|\.plist)? from\b", re.IGNORECASE)
+# What Munki says about every item it then looks for in a catalog it never got.
+_NOT_IN_CATALOGS_RE = re.compile(
+    r"^could not process item .+\. no pkginfo found in catalogs: \[(.*)\]$", re.IGNORECASE)
 
 
 def _split_flat(value: Any) -> List[str]:
@@ -373,8 +379,42 @@ def _is_transient(message: Any, siblings: Iterable[str]) -> bool:
     return any(phrase in lowered for phrase in _TRANSIENT_PHRASES)
 
 
+def _unfetched_catalogs(messages: Iterable[str]) -> Set[str]:
+    """The catalogs a run never got because the server was unreachable."""
+    messages = [_text(m) for m in messages]
+    names: Set[str] = set()
+    for message in messages:
+        named = _BARE_CATALOG_RE.match(message) or _REASONED_CATALOG_RE.match(message)
+        if named and _is_transient(message, messages):
+            names.add(named.group(1).lower())
+    return names
+
+
+def _follows_unfetched_catalog(message: Any, unfetched: Set[str]) -> bool:
+    """Whether a "No pkginfo found" warning only restates a missing catalog.
+
+    Munki carries on without a catalog it could not fetch and then warns about
+    every item in the manifest. With any of the listed catalogs unread, the
+    lookup says nothing about whether the item exists.
+    """
+    if not unfetched:
+        return False
+    found = _NOT_IN_CATALOGS_RE.match(_text(message))
+    return bool(found) and any(
+        name.lower() in unfetched for name in re.findall(r'"([^"]+)"', found.group(1)))
+
+
 def _nameless(problem: Any) -> bool:
     return isinstance(problem, dict) and not _text(problem.get("name"))
+
+
+def _is_suppressed(problem: Any, siblings: Iterable[str], unfetched: Set[str]) -> bool:
+    if not isinstance(problem, dict):
+        return False
+    message = problem.get("message")
+    if _nameless(problem) and _is_transient(message, siblings):
+        return True
+    return _follows_unfetched_catalog(message, unfetched)
 
 
 def _problem_messages(problems: Any) -> List[str]:
@@ -395,7 +435,9 @@ def suppress_transient_problems(module_data: Any) -> int:
     client version at the same moment.
 
     Only nameless problems from the run-level fetches are eligible; a message
-    attributed to an item is left for the item's own state to decide. What is
+    attributed to an item is left for the item's own state to decide. The one
+    exception is "No pkginfo found" for a catalog the same run could not fetch:
+    it names an item but only repeats the missing catalog, once per item. What is
     removed is kept under ``transientProblems`` on the munki section and
     ``transient_items`` on the session it came from, and the run's status,
     ``lastRunSuccess`` and session summary counts are re-derived from what
@@ -420,6 +462,10 @@ def suppress_transient_problems(module_data: Any) -> int:
         for key in ("error_items", "errorItems", "warning_items", "warningItems"):
             siblings += _problem_messages(latest.get(key))
 
+    # An earlier pass may already have set the catalog line aside, so a stored
+    # row is judged with what was recorded as well as what is still listed.
+    unfetched = _unfetched_catalogs(siblings + _problem_messages(munki.get(TRANSIENT_FIELD)))
+
     removed = 0
     recorded: List[Dict[str, str]] = []
 
@@ -431,7 +477,8 @@ def suppress_transient_problems(module_data: Any) -> int:
     # Legacy flattened strings.
     for level, key in ((ERROR, "errors"), (WARNING, "warnings")):
         parts = _split_flat(munki.get(key))
-        keep = [p for p in parts if not _is_transient(p, siblings)]
+        keep = [p for p in parts
+                if not (_is_transient(p, siblings) or _follows_unfetched_catalog(p, unfetched))]
         if len(keep) == len(parts):
             continue
         for part in parts:
@@ -448,7 +495,7 @@ def suppress_transient_problems(module_data: Any) -> int:
         problems = munki.get(key)
         if not isinstance(problems, list):
             continue
-        keep = [p for p in problems if not (_nameless(p) and _is_transient(p.get("message"), siblings))]
+        keep = [p for p in problems if not _is_suppressed(p, siblings, unfetched)]
         if len(keep) == len(problems):
             continue
         for p in problems:
@@ -463,6 +510,8 @@ def suppress_transient_problems(module_data: Any) -> int:
         session_siblings: List[str] = []
         for key in ("error_items", "errorItems", "warning_items", "warningItems"):
             session_siblings += _problem_messages(session.get(key))
+        session_unfetched = _unfetched_catalogs(
+            session_siblings + _problem_messages(session.get(SESSION_TRANSIENT_FIELD)))
         dropped: List[Dict[str, str]] = []
         for level, keys, count_key in (
             (ERROR, ("error_items", "errorItems"), "errors"),
@@ -473,7 +522,7 @@ def suppress_transient_problems(module_data: Any) -> int:
                 if not isinstance(problems, list):
                     continue
                 keep = [p for p in problems
-                        if not (_nameless(p) and _is_transient(p.get("message"), session_siblings))]
+                        if not _is_suppressed(p, session_siblings, session_unfetched)]
                 if len(keep) == len(problems):
                     continue
                 gone = len(problems) - len(keep)
