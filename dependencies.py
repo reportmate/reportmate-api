@@ -395,7 +395,10 @@ def assert_auth_enabled_for_prod() -> None:
 #   admin  -- mutations, deletes, and admin endpoints
 #   usage_aggregate -- anonymous fleet usage for one reported day
 #   inventory_export -- the fleet-wide module lists, read-only, for a data
-#                       export; never device detail, logs or admin
+#                       export. On those lists it sees exactly what read
+#                       sees, including install sessions and event
+#                       messages; it never reaches per-device endpoints,
+#                       event payloads, admin or writes
 #
 # Legacy credentials (shared passphrase, internal secret, managed identity)
 # are granted ALL scopes for backward compatibility, so nothing in the fleet
