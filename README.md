@@ -35,7 +35,7 @@ Module payloads are stored verbatim as JSONB, one column per module. The client 
 Every request is authorized against one of these credentials, then gated by a least-privilege scope (`read` for GETs, `ingest` for telemetry POSTs, `admin` for mutations and admin endpoints):
 
 - **`X-Client-Passphrase`** — the shared fleet passphrase the device agents send. It reads and sends reports. It cannot delete devices, manage API keys or change settings, except for the scheduled-job requests listed in `PASSPHRASE_JOB_REQUESTS`.
-- **`X-Internal-Secret`** — the dashboard's own credential (`API_INTERNAL_SECRET`). Full access; use it to make the first API key. Keep it on the server.
+- **`X-Internal-Secret`** — the dashboard's own credential (`API_INTERNAL_SECRET`). Full access; use it to make the first API key. Keep it on the server. It can be turned off, see below.
 - **`X-API-Key`** — per-client keys (`rm_<id>_<secret>`), scope-limited and audited. Mint these for individual integrations and retire the shared passphrase over time.
 
 For aggregate exports, grant a key only `usage_aggregate` and call
@@ -45,7 +45,6 @@ contain active seconds, launches and active-device counts. Rows with a null appl
 number of eligible devices and the number reporting any application history that day. A zero active
 count means zero for the observed rows. Missing observation coverage makes usage unknown.
 - **`Authorization: Bearer <jwt>`** — a federated OIDC token, described below.
-- **`X-Internal-Secret`** — the dashboard BFF → API hop only.
 
 ### OIDC bearer tokens (SSO)
 
@@ -70,6 +69,21 @@ az account get-access-token --resource api://reportmate --query accessToken -o t
 ```
 
 Only asymmetric signatures (`RS*`/`ES*`) are accepted; `none` and `HS*` are refused to prevent algorithm-confusion attacks. Full env reference: `ENABLE_OIDC_AUTH`, `OIDC_ISSUERS`, `OIDC_AUDIENCE`, `OIDC_JWKS_URI`, `OIDC_ALGORITHMS`, `OIDC_ROLE_SCOPE_MAP`, `OIDC_DEFAULT_SCOPES`, `OIDC_LEEWAY`.
+
+### Admin rights and who made a change
+
+Every write except device reporting needs the `admin` scope, checked by the API itself. A request that carries a verifiable bearer token is judged on that token alone, even if the internal secret is sent with it. Each admin write, refused ones included, adds a row to the `admin_audit` table naming the person or key; with the internal secret, the name is whatever the dashboard sends in `X-Updated-By`.
+
+### Retiring the internal secret
+
+The secret stays accepted by default. To replace it:
+
+1. Configure OIDC above with the audience of the access token your dashboard requests. In Entra, expose a scope such as `access_as_user` on the dashboard's app registration, define an app role with the value `admin` and assign it to your administrators. Set `OIDC_DEFAULT_SCOPES=read` so signed-in people without a role can still read, and require assignment on the enterprise application if not everyone in the tenant should.
+2. On the dashboard, set `AZURE_AD_API_SCOPE` to that scope, sign in again, and check that a change made as an administrator shows your name in `admin_audit`.
+3. Create a key with only the `read` scope (`POST /api/v1/admin/api-keys`) and give it to the dashboard as `REPORTMATE_API_KEY`.
+4. Move any scheduled job that uses the secret to its own API key, then set `ALLOW_INTERNAL_SECRET=false` on the API.
+
+To go back, set `ALLOW_INTERNAL_SECRET=true` (or remove it) and remove `AZURE_AD_API_SCOPE` from the dashboard.
 
 ## Dashboard insights
 

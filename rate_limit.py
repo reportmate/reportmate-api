@@ -92,11 +92,16 @@ class GlobalRateLimitMiddleware(BaseHTTPMiddleware):
             cls._counts = {}
 
     async def dispatch(self, request, call_next):
-        from dependencies import API_INTERNAL_SECRET, resolve_client_ip
+        from dependencies import (
+            ALLOW_INTERNAL_SECRET,
+            API_INTERNAL_SECRET,
+            resolve_client_ip,
+        )
 
         presented = request.headers.get("X-Internal-Secret")
         if (
             presented
+            and ALLOW_INTERNAL_SECRET
             and API_INTERNAL_SECRET
             and hmac.compare_digest(presented, API_INTERNAL_SECRET)
         ):

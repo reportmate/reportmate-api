@@ -286,3 +286,47 @@ def test_settings_name_their_author(client, database, credential, expected):
         if len(c.args) > 1 and isinstance(c.args[1], dict) and "updated_by" in c.args[1]
     ]
     assert saved["updated_by"] == expected
+
+
+@pytest.mark.parametrize("route", READS + WRITES + ADMIN_READS)
+def test_the_secret_works_by_default(client, route):
+    assert dependencies.ALLOW_INTERNAL_SECRET
+    assert allowed(client, route, SECRET)
+
+
+@pytest.mark.parametrize("route", READS + WRITES + ADMIN_READS)
+def test_the_secret_is_refused_once_turned_off(client, monkeypatch, route):
+    monkeypatch.setattr(dependencies, "ALLOW_INTERNAL_SECRET", False)
+    assert status(client, route, SECRET) == 401
+    assert allowed(client, route, token(["admin"]))
+
+
+def test_turned_off_the_secret_does_not_mask_another_credential(
+    client, monkeypatch, api_key
+):
+    monkeypatch.setattr(dependencies, "ALLOW_INTERNAL_SECRET", False)
+    headers = {**SECRET, **api_key("read")}
+    assert allowed(client, ("GET", "/api/v1/devices"), headers)
+    assert status(client, ("DELETE", "/api/v1/device/SERIAL1"), headers) == 403
+
+
+@pytest.mark.parametrize(
+    "value, accepted",
+    [(None, True), ("true", True), ("false", False), ("off", False), ("", False)],
+)
+def test_how_the_setting_is_read(value, accepted):
+    import os
+    import subprocess
+
+    env = {k: v for k, v in os.environ.items() if k != "ALLOW_INTERNAL_SECRET"}
+    if value is not None:
+        env["ALLOW_INTERNAL_SECRET"] = value
+    out = subprocess.run(
+        [sys.executable, "-c", "import dependencies as d; print(d.ALLOW_INTERNAL_SECRET)"],
+        env=env,
+        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.strip() == str(accepted)
