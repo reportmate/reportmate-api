@@ -34,7 +34,8 @@ Module payloads are stored verbatim as JSONB, one column per module. The client 
 
 Every request is authorized against one of these credentials, then gated by a least-privilege scope (`read` for GETs, `ingest` for telemetry POSTs, `admin` for mutations and admin endpoints):
 
-- **`X-Client-Passphrase`** — the shared fleet passphrase the device agents send. Full access. This is the simplest self-host path.
+- **`X-Client-Passphrase`** — the shared fleet passphrase the device agents send. It reads and sends reports. It cannot delete devices, manage API keys or change settings, except for the scheduled-job requests listed in `PASSPHRASE_JOB_REQUESTS`.
+- **`X-Internal-Secret`** — the dashboard's own credential (`API_INTERNAL_SECRET`). Full access; use it to make the first API key. Keep it on the server.
 - **`X-API-Key`** — per-client keys (`rm_<id>_<secret>`), scope-limited and audited. Mint these for individual integrations and retire the shared passphrase over time.
 
 For aggregate exports, grant a key only `usage_aggregate` and call

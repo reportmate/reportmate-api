@@ -12,8 +12,8 @@ Status of the FastAPI tier against production hardening, and what remains.
 
 ## Remaining
 
-### Auth model still grants full access to legacy credentials
+### The internal secret still has full access
 
-`verify_authentication` in `dependencies.py` resolves every request to a principal with a list of scopes. Per-client API keys (`X-API-Key`, managed under `/admin` in `routers/api_keys.py`) and OIDC bearer tokens (`oidc_auth.py`, inert until `ENABLE_OIDC_AUTH` and its issuers and audience are configured) are scope-limited. The legacy credentials, `X-Internal-Secret` and the client passphrase, still receive every scope for backward compatibility, so anything holding them is fully authorized.
+`verify_authentication` in `dependencies.py` resolves every request to a principal with a list of scopes. Per-client API keys (`X-API-Key`, managed under `/admin` in `routers/api_keys.py`) and OIDC bearer tokens (`oidc_auth.py`, inert until `ENABLE_OIDC_AUTH` and its issuers and audience are configured) are scope-limited. The client passphrase reads and sends, plus the scheduled-job requests listed in `PASSPHRASE_JOB_REQUESTS`. `X-Internal-Secret` still receives every scope, so anything holding it is fully authorized.
 
 Writing org settings with `PUT /api/v1/settings` accepts only the internal secret (`require_internal_secret` in `routers/settings.py`); the admin-role check itself is enforced **upstream** in the Next.js proxy. Treat this as a known v1 constraint. Moving callers onto scoped API keys or OIDC, then narrowing the legacy credentials, closes it.
