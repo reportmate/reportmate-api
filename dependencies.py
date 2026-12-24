@@ -1139,6 +1139,10 @@ async def verify_authentication(
             detail=_authentication_required_detail(),
         )
 
+    # Read by the admin audit record; set before the scope gate so that refused
+    # writes are recorded too.
+    request.state.principal = auth
+
     try:
         _enforce_scope(request, auth.get("scopes", []))
     except HTTPException as scope_exc:

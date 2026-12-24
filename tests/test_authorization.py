@@ -220,3 +220,69 @@ def test_every_write_route_needs_admin():
                     continue
                 scope = dependencies._required_scope(method, "/api/v1" + route.path)
                 assert scope == "admin", f"{method} {route.path} needs only {scope}"
+
+
+def audit_rows(database):
+    """The rows written to admin_audit."""
+    calls = database.cursor.return_value.execute.call_args_list
+    return [c.args[1] for c in calls if "INSERT INTO admin_audit" in str(c.args[0])]
+
+
+def test_an_admin_write_records_the_person(client, database):
+    client.delete(
+        "/api/v1/device/SERIAL1?confirm=true",
+        headers={**token(["admin"]), "X-Updated-By": "someone-else@example.org"},
+    )
+    [row] = audit_rows(database)
+    actor, actor_id, auth_method, method, path, query, status_code = row
+    assert actor == "person@example.org"
+    assert actor_id == "object-1"
+    assert (auth_method, method) == ("oidc", "DELETE")
+    assert (path, query) == ("/api/v1/device/SERIAL1", "confirm=true")
+    assert status_code not in (401, 403)
+
+
+def test_a_refused_write_is_recorded(client, database):
+    client.delete("/api/v1/device/SERIAL1", headers=token(["user"]))
+    [row] = audit_rows(database)
+    assert (row[0], row[-1]) == ("person@example.org", 403)
+
+
+def test_an_api_key_write_records_the_key(client, database, api_key):
+    client.patch("/api/v1/device/SERIAL1/archive", headers=api_key("admin"))
+    [row] = audit_rows(database)
+    assert (row[0], row[2]) == ("job", "api_key")
+
+
+def test_a_proxied_write_records_the_name_the_proxy_gives(client, database):
+    headers = {**SECRET, "X-Updated-By": "admin@example.org"}
+    client.patch("/api/v1/device/SERIAL1/archive", headers=headers)
+    client.patch("/api/v1/device/SERIAL1/archive", headers=SECRET)
+    assert [r[0] for r in audit_rows(database)] == [
+        "admin@example.org",
+        "internal_secret",
+    ]
+
+
+def test_reads_reporting_and_anonymous_calls_are_not_recorded(client, database, api_key):
+    client.get("/api/v1/admin/api-keys", headers=token(["admin"]))
+    client.post("/api/v1/events", headers=api_key("ingest"), json={})
+    client.delete("/api/v1/device/SERIAL1")
+    assert audit_rows(database) == []
+
+
+@pytest.mark.parametrize(
+    "credential, expected",
+    [("token", "person@example.org"), ("secret", "claimed@example.org")],
+)
+def test_settings_name_their_author(client, database, credential, expected):
+    database.cursor.return_value.fetchone.return_value = ({}, 1, None, expected)
+    headers = token(["admin"]) if credential == "token" else dict(SECRET)
+    headers["X-Updated-By"] = "claimed@example.org"
+    client.put("/api/v1/settings", headers=headers, json={})
+    [saved] = [
+        c.args[1]
+        for c in database.cursor.return_value.execute.call_args_list
+        if len(c.args) > 1 and isinstance(c.args[1], dict) and "updated_by" in c.args[1]
+    ]
+    assert saved["updated_by"] == expected

@@ -12,6 +12,7 @@ from typing import List
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from authz import actor_for
 from dependencies import (
     ALL_SCOPES,
     audit_api_key,
@@ -37,7 +38,7 @@ class CreateApiKey(BaseModel):
 
 def _actor(auth: dict) -> str:
     """Identify who performed an admin action, for the audit log."""
-    return auth.get("client_id") or auth.get("method") or "unknown"
+    return actor_for(auth) or auth.get("method") or "unknown"
 
 
 @router.post("/admin/api-keys", tags=["admin"])

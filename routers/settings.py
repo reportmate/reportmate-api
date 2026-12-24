@@ -15,8 +15,8 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict
 
+from authz import actor_for, require_admin_principal
 from response_schemas import SettingsResponse, documented
-from authz import require_admin_principal
 from dependencies import (
     cache_get, cache_set, get_db_connection, invalidate_caches, load_sql,
     logger, verify_authentication,
@@ -185,15 +185,6 @@ def get_settings():
     return result
 
 
-def _clean_actor(value: Optional[str]) -> Optional[str]:
-    """Sanitize the proxy-supplied updater identity before storing/logging:
-    strip CR/LF (log-injection), trim, and bound the length."""
-    if not value:
-        return None
-    cleaned = value.replace("\r", "").replace("\n", "").strip()
-    return cleaned[:255] or None
-
-
 @router.put("/settings", tags=["settings"])
 async def put_settings(
     request: Request,
@@ -214,7 +205,7 @@ async def put_settings(
 
     # Persist the (validated) document as-is, preserving any extra fields.
     document = parsed.model_dump(exclude_none=False)
-    actor = _clean_actor(x_updated_by)
+    actor = actor_for(auth, x_updated_by)
 
     try:
         conn = get_db_connection()

@@ -19,6 +19,7 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from starlette.exceptions import HTTPException
 
+from authz import audit_admin_writes
 from etag import ETagMiddleware
 from pagination import PAGINATION_HEADERS
 from metrics import MetricsMiddleware
@@ -181,6 +182,10 @@ app.add_middleware(GlobalRateLimitMiddleware)
 
 # Records request counts/latencies; skips the scrape endpoint itself.
 app.add_middleware(MetricsMiddleware)
+
+
+# Added before the request-id middleware so audit log lines carry the id.
+app.middleware("http")(audit_admin_writes)
 
 
 @app.middleware("http")
