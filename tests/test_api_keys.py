@@ -60,6 +60,9 @@ def test_hash_secret_is_deterministic_sha256():
     "method,path,expected",
     [
         ("GET", "/api/v1/hardware", "read"),
+        ("GET", "/api/v1/applications/usage/aggregate", "usage_aggregate"),
+        ("GET", "/api/v1/applications/usage/aggregate/", "usage_aggregate"),
+        ("GET", "/api/v1/applications/usage", "read"),
         ("HEAD", "/api/v1/devices", "read"),
         ("POST", "/api/v1/events", "ingest"),
         ("DELETE", "/api/v1/device/X", "admin"),
@@ -199,3 +202,56 @@ def test_legacy_passphrase_keeps_full_access(monkeypatch):
     assert c.post("/data", headers=h).status_code == 200
     assert c.delete("/data/1", headers=h).status_code == 200
     assert c.get("/admin/thing", headers=h).status_code == 200
+
+
+# ----- inventory_export ----------------------------------------------------
+
+from dependencies import INVENTORY_EXPORT_PATHS, _accepted_scopes, _enforce_scope  # noqa: E402
+
+
+class _Req:
+    def __init__(self, method, path):
+        self.method = method
+        self.url = type("U", (), {"path": path})()
+
+
+@pytest.mark.parametrize("path", sorted(INVENTORY_EXPORT_PATHS))
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+def test_inventory_export_reaches_each_export_list(method, path):
+    _enforce_scope(_Req(method, path), ["inventory_export"])
+    _enforce_scope(_Req(method, path + "/"), ["inventory_export"])
+
+
+@pytest.mark.parametrize("path", sorted(INVENTORY_EXPORT_PATHS))
+def test_read_keys_keep_the_export_lists(path):
+    _enforce_scope(_Req("GET", path), ["read"])
+
+
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("GET", "/api/v1/device/X"),
+        ("GET", "/api/v1/devices"),
+        ("GET", "/api/v1/events/1/payload"),
+        ("GET", "/api/v1/events/failures"),
+        ("GET", "/api/v1/applications/usage"),
+        ("GET", "/api/v1/applications/usage/aggregate"),
+        ("GET", "/api/v1/installs"),
+        ("GET", "/api/v1/dashboard"),
+        ("GET", "/api/v1/admin/api-keys"),
+        ("POST", "/api/v1/events"),
+        ("POST", "/api/v1/hardware"),
+        ("DELETE", "/api/v1/hardware"),
+        ("OPTIONS", "/api/v1/hardware"),
+    ],
+)
+def test_inventory_export_is_refused_everywhere_else(method, path):
+    with pytest.raises(Exception) as exc:
+        _enforce_scope(_Req(method, path), ["inventory_export"])
+    assert getattr(exc.value, "status_code", None) == 403
+
+
+def test_accepted_scopes_leave_other_mappings_alone():
+    assert _accepted_scopes("GET", "/api/v1/devices") == ("read",)
+    assert _accepted_scopes("POST", "/api/v1/events") == ("ingest",)
+    assert _accepted_scopes("GET", "/api/v1/hardware") == ("read", "inventory_export")

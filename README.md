@@ -36,6 +36,13 @@ Every request is authorized against one of these credentials, then gated by a le
 
 - **`X-Client-Passphrase`** — the shared fleet passphrase the device agents send. Full access. This is the simplest self-host path.
 - **`X-API-Key`** — per-client keys (`rm_<id>_<secret>`), scope-limited and audited. Mint these for individual integrations and retire the shared passphrase over time.
+
+For aggregate exports, grant a key only `usage_aggregate` and call
+`GET /api/v1/applications/usage/aggregate?day=YYYY-MM-DD`. The response covers one completed
+reported day and groups by room, area and platform from current inventory. Rows with an application
+contain active seconds, launches and active-device counts. Rows with a null application contain the
+number of eligible devices and the number reporting any application history that day. A zero active
+count means zero for the observed rows. Missing observation coverage makes usage unknown.
 - **`Authorization: Bearer <jwt>`** — a federated OIDC token, described below.
 - **`X-Internal-Secret`** — the dashboard BFF → API hop only.
 
@@ -63,6 +70,58 @@ az account get-access-token --resource api://reportmate --query accessToken -o t
 
 Only asymmetric signatures (`RS*`/`ES*`) are accepted; `none` and `HS*` are refused to prevent algorithm-confusion attacks. Full env reference: `ENABLE_OIDC_AUTH`, `OIDC_ISSUERS`, `OIDC_AUDIENCE`, `OIDC_JWKS_URI`, `OIDC_ALGORITHMS`, `OIDC_ROLE_SCOPE_MAP`, `OIDC_DEFAULT_SCOPES`, `OIDC_LEEWAY`.
 
+## Dashboard insights
+
+The dashboard's insight cards come from small cached endpoints, one per card, so a client can request them all at once and draw each card as soon as it arrives. Each card answers one question with a few counts and short top-N lists, so no client downloads a bulk report to draw one. The cards are `installHealth`, `managementToolLogs`, `checkinGaps`, `rebootDebt`, `protectionGaps`, `storage`, `updateDebt`, `softwareRisk`, `expiringCertificates`, `directoryServices`, `userAccounts`, `connectivityProblems` and `appUsage`. The old names `managementToolErrors` (for `managementToolLogs`) and `osCurrency` (for `updateDebt`) still answer for one release. Update Debt is OS Currency plus the devices with pending and deferred updates; Reboot Debt counts uptime only. Request one card for one platform:
+
+```
+curl -H "X-API-Key: $REPORTMATE_KEY" "http://localhost:8000/api/v1/dashboard/insights/storage?platform=macOS"
+```
+
+`platform` is `all` (the default), `macOS` or `Windows`, and `includeArchived=true` counts archived devices too. The response is `{card, platform, includeArchived, generatedAt, data}`. `data` is the card itself, with its own `generatedAt`. A card that fails server-side has `data` set to `{"error": "..."}`, and the other cards are unaffected.
+
+App Usage takes its own filters: comma-separated inventory `usages` and `catalogs`, and `days` (30 by default). It returns the ten most-used apps and the usage and catalog values available to filter by:
+
+```
+curl -H "X-API-Key: $REPORTMATE_KEY" "http://localhost:8000/api/v1/dashboard/insights/appUsage?usages=Shared&catalogs=Lab"
+```
+
+`GET /api/v1/dashboard/insights` returns every card except App Usage in one document, `{generatedAt, platform, includeArchived, cards}`, built from the same per-card cache.
+
+Every number and list item the apps can click carries a `link` with the report path and the full filter it opens, for example:
+
+```
+{"count": 42, "link": {"path": "/hardware", "params": {"storage": "low", "platform": "macOS"}}}
+```
+
+Each card is aggregate SQL over the module tables, run under a 20-second statement timeout. A background refresher recomputes every card, App Usage included, for `all`, `macOS` and `Windows` every four minutes. It runs one card at a time with a short pause between cards, so requests are answered from the cache. A cached value lasts five minutes, or one minute for a card that failed. A value past that is still served while a single background refresh replaces it. Only a combination nobody has asked for yet is computed on request, and concurrent requests for it share one computation.
+
+The `X-Insights-Cache` response header says `fresh`, `stale` or `miss`, and `Age` gives the value's age in seconds. Every response carries an ETag, so a client that polls with `If-None-Match` gets a 304 with no body until the card changes.
+
+Management Tools Logs counts the error and warning lines in each management tool's log tails over the last 24 hours. The MDM agent is not one of those tools, so a log root the client tags as the MDM or enrollment agent, or one named after the MDM the device is enrolled in, is left out. Ingest parses the tails once, as they arrive, and stores a small `levelSummary` on each log root: error and warning counts per UTC hour, and the most frequent error messages with the leading timestamp and level, numbers, paths and GUIDs stripped. The card groups messages by tool and message text. The card is SQL over those summaries, so it never reads the tails themselves.
+
+The devices behind a tool's row come from the same summaries. This lists the devices with error lines in the Munki or Cimian log over the last 24 hours, most lines first:
+
+```
+curl -H "X-API-Key: $REPORTMATE_KEY" "http://localhost:8000/api/v1/dashboard/insights/managementToolLogs/devices?tool=installs&level=error&hours=24&platform=macOS"
+```
+
+`tool` is the log root key from the card's link, `level` is `error` or `warning`, and `hours` is 1 to 168. The response is `{tool, level, hours, platform, generatedAt, devices}`. Each device has `serialNumber`, `deviceName`, `platform`, `count`, `lastAt` (the start of the latest UTC hour with such a line) and a `link` to its log viewer. It is cached like the cards.
+
+User Accounts is built from the Identity report's own rules. Authentication is Modern (Platform SSO registered, or Windows Hello not disabled), Legacy (bound to Active Directory or LDAP) or Standard, each linking to `/identity?auth=<key>`. It lists the five administrator account names on the most devices, each linking to `/identity?admin=<name>`, and counts the devices with more than one local admin (`/identity?admins=extra`).
+
+The fleet Management Tools Logs report reads the same summaries, over 24 hours or 7 days. This lists the tools, the common error messages and the devices behind them, here narrowed to errors in Munki and Cimian over 7 days:
+
+```
+curl -H "X-API-Key: $REPORTMATE_KEY" "http://localhost:8000/api/v1/management/logs/fleet?hours=168&tool=installs&level=error"
+```
+
+The response is `{hours, platform, filters, generatedAt, tools, messages, devices, devicesTruncated}`. Each tool has its device and line counts, `lastAt` and an hourly `trend`. Each message has a stable `id`, which `message=` takes to list only the devices that logged it. The card's links open this report at `/management/logs`. `GET /api/v1/management/logs/{tool}` still returns one tool's raw lines.
+
+The Directory Services card uses the Identity report's Directory Services classification and names: Cloud Joined, Domain Joined (split into Trusted, Unconfirmed and Broken by domain trust), Standard and Unjoined. The card is `{total, segments, shared, assigned}`. Its segments are `cloud`, `domain` (with `children` `trusted`, `unconfirmed` and `broken`), `standard` and `unjoined`, each with the report's label, and each links to `/identity?directory=<key>`.
+
+These environment variables tune it: `INSIGHTS_CACHE_TTL_SECONDS` (300), `INSIGHTS_ERROR_TTL_SECONDS` (60), `INSIGHTS_REFRESH_INTERVAL_SECONDS` (240), `INSIGHTS_REFRESH_STAGGER_SECONDS` (1), `INSIGHTS_BACKGROUND_REFRESH` (true), `INSIGHTS_WARM_DELAY_SECONDS` (15), `INSIGHTS_STATEMENT_TIMEOUT_SECONDS` (20), `INSIGHTS_CONCURRENCY` (3, capped at a quarter of `DB_POOL_MAX`, which bounds on-demand computations) and `INSIGHTS_CACHE_MAX_ENTRIES` (256).
+
 ## License
 
 AGPL-3.0. If you self-host this for your own fleet, you're done — use it, change it, run it, that's the whole point.
@@ -73,11 +132,13 @@ The client agents and Terraform modules live in separate repos and are Apache-2.
 
 ## Trademark
 
-The name "ReportMate" and the logo are not part of the license grant. Fork the code freely, but rename your fork. [TRADEMARK.md](https://github.com/reportmate/.github/blob/main/TRADEMARK.md) has the details.
+The name "ReportMate" and the logo are not part of the license grant. Fork the code freely, but rename your fork.
 
 ## Contributing
 
 PRs are welcome. First-time contributors get pinged by the CLA Assistant bot to sign a one-page CLA — this is what makes the dual-license model legally work. Sign it once and you're set for all future PRs.
+
+Development guide: [wiki](wiki/README.md)
 
 ## The rest of the project
 

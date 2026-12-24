@@ -175,3 +175,55 @@ def test_the_run_event_stays_when_real_problems_remain():
     assert not run_event_is_moot(data, "warning")
     untouched = stamp_items(munki_module(errors=[{"message": MANIFEST_404}]))
     assert not run_event_is_moot(untouched, "error")
+
+
+def not_found(item, *catalogs):
+    listed = ", ".join(f'"{c}"' for c in catalogs or ("Production",))
+    return {"name": item, "message": f"Could not process item {item} for install. "
+                                     f"No pkginfo found in catalogs: [{listed}]"}
+
+
+def test_not_found_warnings_go_with_the_catalog_that_was_never_fetched():
+    warnings = [not_found("Excel"), not_found("Low Profile"), not_found("Teams", "Testing", "Production")]
+    data = munki_module(errors=[{"message": BARE}], warnings=warnings)
+    suppress_transient_problems(data)
+    munki = data["munki"]
+    assert "warnings" not in munki
+    assert munki["warningItems"] == []
+    session = munki["sessions"][0]
+    assert session["warning_items"] == []
+    assert session["summary"] == {"errors": 0, "warnings": 0}
+    assert {"level": "warning", "message": warnings[0]["message"]} in munki[TRANSIENT_FIELD]
+    assert munki["status"] == "Active"
+    assert install_issue_counts(data) == (0, 0, 0, 0)
+    assert run_event_is_moot(data, "warning")
+
+
+def test_an_item_missing_from_a_catalog_that_was_read_is_still_a_warning():
+    data = munki_module(warnings=[not_found("Excel")])
+    assert suppress_transient_problems(data) == 0
+    assert install_issue_counts(data) == (0, 0, 0, 1)
+
+    other = munki_module(errors=[{"message": BARE}], warnings=[not_found("Excel", "Testing")])
+    suppress_transient_problems(other)
+    assert [p["name"] for p in other["munki"]["warningItems"]] == ["Excel"]
+    assert install_issue_counts(other) == (0, 0, 0, 1)
+
+
+def test_a_catalog_the_server_refused_keeps_its_not_found_warnings():
+    data = munki_module(errors=[{"message": HTTP404}, {"message": BARE}], warnings=[not_found("Excel")])
+    assert suppress_transient_problems(data) == 0
+    assert install_issue_counts(data) == (0, 0, 2, 1)
+
+
+def test_a_row_stored_before_this_rule_is_corrected_once():
+    data = munki_module(warnings=[not_found("Excel")])
+    recorded = [{"level": "error", "message": BARE}]
+    data["munki"][TRANSIENT_FIELD] = list(recorded)
+    data["munki"]["sessions"][0][SESSION_TRANSIENT_FIELD] = list(recorded)
+    suppress_transient_problems(data)
+    assert install_issue_counts(data) == (0, 0, 0, 0)
+    assert data["munki"]["status"] == "Active"
+    once = copy.deepcopy(data)
+    assert suppress_transient_problems(data) == 0
+    assert data == once

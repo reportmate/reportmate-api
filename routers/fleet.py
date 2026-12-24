@@ -2,13 +2,14 @@
 
 import json
 import time as _time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from pagination import add_pagination_headers
 from log_tails import classify_line, normalize_message, parse_levels, sql_pattern_for_levels
+from routers.management_enrollment import enrollment_fields
 
 from dependencies import (
     cache_get, cache_set, get_db_connection, load_sql, logger,
@@ -18,6 +19,7 @@ from dependencies import (
 from routers.inventory_state import fetch_inventory_states, is_stored, normalize_serial
 
 router = APIRouter(tags=["fleet"])
+AGGREGATE_USAGE_ROW_LIMIT = 20_000
 
 # Well-known Windows service principals. Matched on the portion after the
 # domain separator so the localized authority names (NT-AUTORITAET, AUTORITE NT)
@@ -385,6 +387,41 @@ def fold_installed_devices(rows, picked_by_lower: Dict[str, str]) -> Dict[str, s
             key = canonicalize_app_name(raw) or raw
         folded.setdefault(key.lower(), set()).update(serials or [])
     return folded
+
+
+@router.get("/applications/usage/aggregate", dependencies=[Depends(verify_authentication)])
+def get_aggregate_application_usage(
+    response: Response,
+    day: date = Query(..., description="One completed date as recorded by reporting devices"),
+):
+    """Report usage and device coverage by room, area and platform, without identities.
+
+    The location dimensions describe current inventory. They do not reconstruct historical
+    device assignments. A device is observed if it sent any application history on the day.
+    """
+    today = datetime.now(timezone.utc).date()
+    if not today - timedelta(days=548) <= day < today:
+        raise HTTPException(422, "Choose a completed day within the last 548 days")
+    connection = get_db_connection()
+    try:
+        cursor = connection.cursor()
+        cursor.execute(
+            load_sql("devices/application_usage_aggregate"),
+            (day, AGGREGATE_USAGE_ROW_LIMIT + 1),
+        )
+        columns = [column[0] for column in cursor.description]
+        rows = cursor.fetchall()
+    finally:
+        connection.close()
+    if len(rows) > AGGREGATE_USAGE_ROW_LIMIT:
+        raise HTTPException(503, "The day exceeds the aggregate row budget")
+    response.headers["Cache-Control"] = "private, no-store"
+    return {
+        "version": 1,
+        "day": day,
+        "locationBasis": "current_inventory",
+        "rows": [dict(zip(columns, row, strict=True)) for row in rows],
+    }
 
 
 @router.get("/applications/usage", dependencies=[Depends(verify_authentication)], tags=["fleet"])
@@ -2854,6 +2891,8 @@ def get_bulk_security(
                  ssh_status_display, ssh_is_configured, ssh_is_service_running, rdp_enabled,
                  certificate_count, expired_cert_count, expiring_soon_cert_count,
                  user_expired_cert_count, os_root_expired_cert_count,
+                 actionable_cert_count, system_managed_cert_count, trust_store_cert_count,
+                 system_managed_expired_cert_count,
                  cve_count, critical_cve_count, actively_exploited_cve_count,
                  # Protection posture
                  lsa_protection_enabled, lsa_protection_mode, tamper_protected,
@@ -2928,6 +2967,12 @@ def get_bulk_security(
                     'expiringSoonCertCount': expiring_soon_cert_count or 0,
                     'userExpiredCertCount': user_expired_cert_count or 0,
                     'osRootExpiredCertCount': os_root_expired_cert_count or 0,
+                    # Expired and expiring counts above are actionable
+                    # certificates only; these say what the rest hold.
+                    'actionableCertCount': actionable_cert_count or 0,
+                    'systemManagedCertCount': system_managed_cert_count or 0,
+                    'trustStoreCertCount': trust_store_cert_count or 0,
+                    'systemManagedExpiredCertCount': system_managed_expired_cert_count or 0,
                     # Vulnerabilities (unpatched only; total via securityCves array if needed)
                     'cveCount': cve_count or 0,
                     'criticalCveCount': critical_cve_count or 0,
@@ -2968,13 +3013,19 @@ def get_bulk_security(
         raise HTTPException(status_code=500, detail=f"Failed to retrieve bulk security: {str(e)}")
 
 CERT_SEARCH_HARD_LIMIT = 10000
+CERT_CLASS_FILTERS = ("actionable", "system-managed", "trust-store", "hidden", "all")
 
 @router.get("/security/certificates", dependencies=[Depends(verify_authentication)], tags=["fleet"])
 def search_fleet_certificates(
     search: str = Query(default="", description="Search term to match against certificate commonName, issuer, subject, or serialNumber"),
     status: str = Query(default="all", description="Filter by certificate status: all, valid, expired, expiring"),
     limit: int = Query(default=1000, ge=1, le=CERT_SEARCH_HARD_LIMIT, description=f"Maximum results to return (max {CERT_SEARCH_HARD_LIMIT})"),
-    include_archived: bool = Query(default=False, alias="includeArchived", description="Include archived devices in results")
+    include_archived: bool = Query(default=False, alias="includeArchived", description="Include archived devices in results"),
+    cert_class: str = Query(
+        default="actionable",
+        alias="class",
+        description="Certificate class: actionable (default), system-managed, trust-store, hidden (everything not actionable) or all",
+    ),
 ):
     """
     Fleet-wide certificate search endpoint.
@@ -2987,9 +3038,19 @@ def search_fleet_certificates(
     - status: Filter by cert status (all, valid, expired, expiring)
     - limit: Maximum results to return (default 1000, hard cap 10000)
     - includeArchived: Include archived devices
+    - class: actionable (default), system-managed, trust-store, hidden or all.
+      Actionable certificates are the ones someone has to renew; the rest are
+      rotated by the OS or an agent, or are OS trust-store roots
+      (certificate_class.py).
     """
+    cert_class = (cert_class or "actionable").strip().lower()
+    if cert_class not in CERT_CLASS_FILTERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"class must be one of: {', '.join(CERT_CLASS_FILTERS)}",
+        )
     try:
-        _ckey = (search.strip(), status.strip().lower(), include_archived, limit)
+        _ckey = (search.strip(), status.strip().lower(), include_archived, limit, cert_class)
         _cached = cache_get("security_certs", _ckey)
         if _cached is not None:
             return _cached
@@ -3006,6 +3067,7 @@ def search_fleet_certificates(
             "status": status.strip().lower(),
             "include_archived": include_archived,
             "max_results": limit,
+            "cert_class": cert_class,
         })
         rows = cursor.fetchall()
         conn.close()
@@ -3020,7 +3082,8 @@ def search_fleet_certificates(
                  not_after, not_before, days_until_expiry,
                  is_expired, is_expiring_soon,
                  store_name, store_location, key_algorithm,
-                 cert_serial_number, is_self_signed) = row
+                 cert_serial_number, is_self_signed,
+                 row_class, display_name, issuer_name, keychain_path, thumbprint) = row
                 
                 results.append({
                     'serialNumber': serial_number,
@@ -3040,6 +3103,11 @@ def search_fleet_certificates(
                     'keyAlgorithm': key_algorithm,
                     'certSerialNumber': cert_serial_number,
                     'isSelfSigned': bool(is_self_signed),
+                    'class': row_class,
+                    'displayName': display_name or common_name,
+                    'issuerName': issuer_name or issuer,
+                    'path': keychain_path,
+                    'thumbprint': thumbprint,
                 })
             except Exception as e:
                 logger.warning(f"Error processing certificate row: {e}")
@@ -3279,7 +3347,8 @@ def get_bulk_management(
                     'isEnrolled': is_enrolled,
                     # Pre-extracted fields (replaces raw blob)
                     'autopilotConfig': management_data.get('autopilot_config') or management_data.get('autopilotConfig') if management_data else None,
-                    'osName': db_os_name  # real OS name from the devices table
+                    'osName': db_os_name,  # real OS name from the devices table
+                    **enrollment_fields(management_data, mdm_certificate, mdm_enrollment),
                 })
 
                 # Fall back to embedded system data only when the devices table
@@ -3797,7 +3866,7 @@ def get_bulk_identity(
                 # Do NOT return the full raw identity blob (~50KB per device)
                 summary = {}
                 users_preview = []
-                admin_usernames: list[str] = []
+                admin_accounts: list[dict] = []
                 logged_in_usernames = []
                 btmdb = {}
                 secure_token = {}
@@ -3833,7 +3902,12 @@ def get_bulk_identity(
                             if key in _seen_admins:
                                 continue
                             _seen_admins.add(key)
-                            admin_usernames.append(str(name))
+                            creation_time = (u.get('creationTime') or u.get('creation_time')
+                                             or u.get('accountCreated') or u.get('createdAt') or u.get('created_at'))
+                            admin_accounts.append({
+                                'username': str(name),
+                                'creationTime': creation_time if isinstance(creation_time, str) and creation_time.strip() else None,
+                            })
                     
                     # Mac client emits raw osquery shape ({'user': ...}); Windows client
                     # emits the C# LoggedInUser model ({'username': ...}). Accept both.
@@ -3881,7 +3955,8 @@ def get_bulk_identity(
                     'fleet': fleet,
                     'summary': summary,
                     'users': users_preview,
-                    'adminUsernames': admin_usernames,
+                    'adminUsernames': [account['username'] for account in admin_accounts],
+                    'adminAccounts': admin_accounts,
                     'loggedInUsernames': logged_in_usernames,
                     # The full health record, not just size and status. The
                     # consumer of this field is a fleet alert that has to decide
@@ -3973,84 +4048,6 @@ def get_bulk_identity(
     except Exception as e:
         logger.error(f"Failed to get bulk identity: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to retrieve bulk identity: {str(e)}")
-
-
-@router.get("/profiles", dependencies=[Depends(verify_authentication)], tags=["fleet"])
-def get_bulk_profiles(
-    include_archived: bool = Query(default=False, alias="includeArchived", description="Include archived devices in results"),
-    limit: Optional[int] = Query(default=None, ge=1, le=5000, description="Maximum items to return"),
-    offset: int = Query(default=0, ge=0, description="Number of items to skip"),
-):
-    """
-    Bulk profiles endpoint for fleet-wide MDM profile and configuration data.
-    
-    Returns devices with MDM profiles, configuration profiles, and management settings.
-    Used by /devices/profiles page for fleet-wide profile visibility.
-    By default, archived devices are excluded. Use includeArchived=true to include them.
-    """
-    try:
-        _ckey = (include_archived,)
-        _cached = cache_get("profiles", _ckey)
-        if _cached is not None:
-            return paginate(_cached, limit, offset)
-        _t0 = _time.monotonic()
-        logger.info("Fetching bulk profiles data")
-        
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        
-        query = load_sql("devices/bulk_profiles")
-        
-        cursor.execute(query, {"include_archived": include_archived})
-        rows = cursor.fetchall()
-        inventory_states = fetch_inventory_states(conn)
-        conn.close()
-        
-        logger.info(f"Retrieved {len(rows)} devices with profiles data")
-        
-        devices = []
-        for row in rows:
-            try:
-                serial_number, device_uuid, last_seen, profiles_data, profiles_collected_at, profiles_updated_at, device_name, computer_name, usage, catalog, location, asset_tag = row
-                
-                # Extract profile summary from JSONB data
-                profile_list = []
-                profile_count = 0
-                if profiles_data and isinstance(profiles_data, dict):
-                    profile_list = profiles_data.get('profiles', profiles_data.get('configurationProfiles', []))
-                    if isinstance(profile_list, list):
-                        profile_count = len(profile_list)
-                    else:
-                        profile_list = []
-                
-                devices.append({
-                    'id': serial_number,
-                    'deviceId': serial_number,
-                    'deviceName': device_name or computer_name or serial_number,
-                    'serialNumber': serial_number,
-                    'assetTag': asset_tag,
-                    'lastSeen': last_seen.isoformat() if last_seen else None,
-                    'collectedAt': profiles_collected_at.isoformat() if profiles_collected_at else None,
-                    'updatedAt': profiles_updated_at.isoformat() if profiles_updated_at else None,
-                    'usage': usage,
-                    'catalog': catalog,
-                    'location': location,
-                    'profileCount': profile_count,
-                    'profiles': profile_list[:50],  # Cap at 50 profiles per device for bulk response
-                })
-            except Exception as e:
-                logger.warning(f"Error processing profiles for device {row[0]}: {e}")
-                continue
-        
-        logger.info(f"Processed {len(devices)} devices with profiles data")
-        attach_inventory_states(devices, inventory_states)
-        cache_set("profiles", devices, _ckey)
-        logger.info(f"[PERF] /api/devices/profiles: {_time.monotonic()-_t0:.3f}s ({len(devices)} devices)")
-        return paginate(devices, limit, offset)
-        
-    except Exception as e:
-        logger.error(f"Failed to get bulk profiles: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to retrieve bulk profiles: {str(e)}")
 
 
 # ---------------------------------------------------------------------------

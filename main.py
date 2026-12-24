@@ -40,9 +40,18 @@ from routers import (
     events,
     fleet,
     health,
+    identity_posture,
+    insights,
     inventory_state,
+    management_profiles,
     settings,
     statistics,
+    system_services,
+    security_vulnerabilities,
+    system_updates,
+    system_background,
+    system_extensions,
+    system_binaries,
 )
 
 # ── Pre-load SQL queries into memory ────────────────────────────
@@ -66,7 +75,10 @@ async def lifespan(app: FastAPI):
         logger.info("[STARTUP] Database migrations at head")
     except Exception as e:
         logger.error(f"[STARTUP] Migrations failed: {e}")
+    # Fill the dashboard insights cache in the background; startup does not wait.
+    insights.start_warmup()
     yield
+    insights.stop_warmup()
     # Drain the connection pool on shutdown.
     close_db_pool()
 
@@ -199,6 +211,10 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 for _router_mod in (
     health,
     devices,
+    # Before fleet: GET /management/logs/fleet would otherwise be taken by
+    # fleet's GET /management/logs/{tool} as a tool named "fleet".
+    insights,
+    management_profiles,
     fleet,
     events,
     statistics,
@@ -207,6 +223,13 @@ for _router_mod in (
     api_keys,
     auth_config,
     inventory_state,
+    system_services,
+    identity_posture,
+    security_vulnerabilities,
+    system_updates,
+    system_background,
+    system_extensions,
+    system_binaries,
 ):
     app.include_router(_router_mod.router, prefix="/api/v1")
 
@@ -235,7 +258,7 @@ def custom_openapi():
             "in": "header",
             "name": "X-API-Key",
             "description": "Per-client scoped API key (`rm_<id>_<secret>`), "
-            "carrying read / ingest / admin scopes. Preferred.",
+            "carrying read / ingest / admin / usage_aggregate / inventory_export scopes. Preferred.",
         },
         "ClientPassphrase": {
             "type": "apiKey",
@@ -284,6 +307,7 @@ async def root():
             "events_submit": "/api/v1/events (POST)",
             "negotiate": "/api/v1/negotiate",
             "dashboard": "/api/v1/dashboard",
+            "dashboard_insights": "/api/v1/dashboard/insights",
         },
     }
 

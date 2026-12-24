@@ -72,7 +72,69 @@ _log_handler.setFormatter(
     )
 )
 _log_handler.addFilter(_RequestIdFilter())
-logging.basicConfig(level=logging.INFO, handlers=[_log_handler])
+# Stdout is billed: every line this process writes lands in
+# ContainerAppConsoleLogs_CL. Measured against the workspace over 24h on
+# 2026-08-25 the API wrote 1,469,364 lines a day (~44M/30d, 18.8 GB), split:
+#
+#   azure.core HTTP-logging policy   814,847  55.5%   (multi-line request and
+#                                                      response header dumps,
+#                                                      one pair per Web PubSub
+#                                                      broadcast, i.e. per
+#                                                      check-in)
+#   this app's own INFO lines        558,477  38.0%   (of which ~456k were the
+#                                                      per-check-in ingest
+#                                                      chatter in routers/
+#                                                      events.py and ~128k the
+#                                                      per-device lines in the
+#                                                      /devices list)
+#   uvicorn access log                85,403   5.8%
+#   everything else (WARNING,         ~10,600   0.7%
+#   ERROR, alembic, startup)
+#
+# Two rules follow from that split, and they are deliberately independent of
+# each other so neither depends on an env var being set correctly:
+#
+# 1. Third-party and SDK loggers are pinned to WARNING unconditionally. Their
+#    INFO output is never something this service asked for, and the azure.core
+#    policy alone is over half the bill. Pinning is not conditional on
+#    LOG_LEVEL, so a developer raising verbosity locally does not reopen it.
+# 2. This app's own loggers follow LOG_LEVEL, default INFO. INFO is safe as a
+#    default because the per-check-in and per-device lines have been moved to
+#    DEBUG at the call sites -- the hot paths emit one INFO line per unit of
+#    work, not one per device, module or request. Set LOG_LEVEL=WARNING to
+#    drop even that summary line; set DEBUG to get the chatter back.
+#
+# force=True so the level applies even if something (a test harness, an
+# embedding server) attached a root handler before this import.
+_THIRD_PARTY_LOG_LEVEL = logging.WARNING
+_NOISY_LOGGERS = (
+    "azure",
+    "azure.core",
+    "azure.core.pipeline.policies.http_logging_policy",
+    "azure.identity",
+    "azure.messaging",
+    "urllib3",
+    "asyncio",
+)
+_LOG_LEVEL_NAMES = ("CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG")
+_requested_log_level = os.getenv("LOG_LEVEL", "").strip().upper()
+# An empty or misspelt LOG_LEVEL must not stop the API from importing:
+# basicConfig raises ValueError on an unknown level name, which would take
+# every worker down at startup. Fall back to INFO and say so once.
+_log_level = (
+    _requested_log_level if _requested_log_level in _LOG_LEVEL_NAMES else "INFO"
+)
+logging.basicConfig(
+    level=_log_level,
+    handlers=[_log_handler],
+    force=True,
+)
+for _noisy in _NOISY_LOGGERS:
+    logging.getLogger(_noisy).setLevel(_THIRD_PARTY_LOG_LEVEL)
+if _requested_log_level and _requested_log_level != _log_level:
+    logging.getLogger(__name__).warning(
+        f"Ignoring unknown LOG_LEVEL {_requested_log_level!r}; using INFO"
+    )
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -117,7 +179,6 @@ _CACHE_TTL: dict = {
     "security": 30,
     "security_certs": 30,
     "peripherals": 30,
-    "profiles": 30,
     "identity": 30,
     "system": 30,
     "inventory": 30,
@@ -218,7 +279,7 @@ def load_sql(name: str) -> str:
         raise OSError(f"Cannot read SQL file: {sql_path}") from e
 
     SQL_QUERIES[name] = query
-    logger.info(f"Loaded SQL query: {name}")
+    logger.debug(f"Loaded SQL query: {name}")
     return query
 
 
@@ -229,7 +290,6 @@ def preload_sql_queries():
         "devices/bulk_installs",
         "devices/bulk_network",
         "devices/bulk_security",
-        "devices/bulk_profiles",
         "devices/bulk_management",
         "devices/bulk_inventory",
         "devices/bulk_system",
@@ -395,13 +455,19 @@ def assert_auth_enabled_for_prod() -> None:
 #   read   -- fleet/device GETs
 #   ingest -- POST telemetry (events, device upsert)
 #   admin  -- mutations, deletes, and admin endpoints
+#   usage_aggregate -- anonymous fleet usage for one reported day
+#   inventory_export -- the fleet-wide module lists, read-only, for a data
+#                       export. On those lists it sees exactly what read
+#                       sees, including install sessions and event
+#                       messages; it never reaches per-device endpoints,
+#                       event payloads, admin or writes
 #
 # Legacy credentials (shared passphrase, internal secret, managed identity)
 # are granted ALL scopes for backward compatibility, so nothing in the fleet
 # breaks. Only per-client API keys are scope-limited; migrate callers onto
 # scoped keys over time, then retire the shared passphrase.
 
-ALL_SCOPES = ("read", "ingest", "admin")
+ALL_SCOPES = ("read", "ingest", "admin", "usage_aggregate", "inventory_export")
 API_KEY_PREFIX = "rm"
 
 
@@ -409,6 +475,8 @@ def _required_scope(method: str, path: str) -> str:
     """Map an HTTP request to the scope it requires."""
     if "/admin" in path:
         return "admin"
+    if method in ("GET", "HEAD") and path.rstrip("/") == "/api/v1/applications/usage/aggregate":
+        return "usage_aggregate"
     if method in ("GET", "HEAD", "OPTIONS"):
         return "read"
     if method == "POST":
@@ -416,10 +484,42 @@ def _required_scope(method: str, path: str) -> str:
     return "admin"  # PUT, PATCH, DELETE
 
 
+# The fleet-wide lists a bulk inventory export pages through. A read key keeps
+# them; an inventory_export key gets these and nothing else. /events here is the
+# list only: /events/{id}/payload and /events/failures stay read.
+INVENTORY_EXPORT_PATHS = frozenset({
+    "/api/v1/hardware",
+    "/api/v1/system",
+    "/api/v1/network",
+    "/api/v1/security",
+    "/api/v1/management",
+    "/api/v1/inventory",
+    "/api/v1/peripherals",
+    "/api/v1/identity",
+    "/api/v1/installs/full",
+    "/api/v1/applications",
+    "/api/v1/events",
+})
+
+
+def _accepted_scopes(method: str, path: str) -> tuple:
+    """Every scope that satisfies a request: the required one, plus
+    inventory_export on the export lists."""
+    required = _required_scope(method, path)
+    if (
+        required == "read"
+        and method in ("GET", "HEAD")
+        and path.rstrip("/") in INVENTORY_EXPORT_PATHS
+    ):
+        return (required, "inventory_export")
+    return (required,)
+
+
 def _enforce_scope(request: Request, scopes) -> None:
     """Raise 403 if the authenticated principal lacks the required scope."""
-    required = _required_scope(request.method, request.url.path)
-    if required not in (scopes or []):
+    accepted = _accepted_scopes(request.method, request.url.path)
+    required = accepted[0]
+    if not any(s in (scopes or []) for s in accepted):
         raise HTTPException(
             status_code=403,
             detail=f"This credential lacks the required '{required}' scope.",
@@ -1726,7 +1826,7 @@ async def broadcast_event(event_data: dict):
         return
     try:
         service.send_to_all(message=event_data, content_type="application/json")
-        logger.info(
+        logger.debug(
             f"Broadcast event to WebPubSub: {event_data.get('kind', 'unknown')} for {event_data.get('device', 'unknown')}"
         )
     except Exception as e:
