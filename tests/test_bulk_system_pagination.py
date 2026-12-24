@@ -189,15 +189,15 @@ def test_install_date_carries_an_explicit_utc_offset(client):
     ("2026-08-25T20:07:17", "2026-08-25T20:07:17+00:00"),
     ("2026-08-25T20:07:17Z", "2026-08-25T20:07:17+00:00"),
     ("2026-08-25T20:07:17.250", "2026-08-25T20:07:17.250000+00:00"),
-    ("2026-08-25T13:07:17-07:00", "2026-08-25T20:07:17+00:00"),
+    ("2026-08-25T13:07:17-07:00", "2026-08-25T13:07:17-07:00"),
     ("not a date", "not a date"),
     ("", None),
     (None, None),
 ])
 def test_install_date_normalisation(raw, projected):
-    from routers.fleet import utc_install_date
+    from routers.fleet import install_date_with_offset
 
-    assert utc_install_date(raw) == projected
+    assert install_date_with_offset(raw) == projected
 
 
 def test_a_never_upgraded_machine_is_zero_not_missing(client, monkeypatch):

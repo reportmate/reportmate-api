@@ -127,21 +127,23 @@ def _parse_iso(raw: Any) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
-def utc_install_date(raw: Any) -> Optional[str]:
+def install_date_with_offset(raw: Any) -> Optional[str]:
     """The OS install date as ISO-8601 with an explicit UTC offset, or None.
 
-    The Windows client derives installDate from a Unix epoch and serialises it
-    without an offset, so the stored value is UTC wall-clock time that reads as
-    local time to anyone who parses it naively. Stamping the offset here makes the
-    basis part of the value instead of an assumption each consumer has to repeat.
-    A value that already carries an offset is converted to UTC; one that cannot be
-    parsed is passed through as collected rather than dropped.
+    A client reports the date in the computer's own time zone, and that offset is
+    kept: it is the only record of what the clock on the machine said. Older
+    clients serialise a UTC time without an offset, which reads as local time to
+    anyone who parses it naively, so those are marked as UTC. A value that cannot
+    be parsed is passed through as collected rather than dropped.
     """
     if not raw:
         return None
-    parsed = _parse_iso(raw)
-    if parsed is None:
+    try:
+        parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
         return str(raw)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.isoformat()
 
 
@@ -3596,7 +3598,7 @@ def get_bulk_system(
                     'locale': locale or None,
                     'timeZone': time_zone or None,
                     'keyboardLayout': keyboard_layouts or None,
-                    'installDate': utc_install_date(install_date),
+                    'installDate': install_date_with_offset(install_date),
                     'featureUpdate': feature_update or None,
                     'lastInPlaceUpgrade': last_in_place_upgrade or None,
                     'inPlaceUpgradeCount': in_place_upgrade_count,
