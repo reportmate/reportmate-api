@@ -19,8 +19,14 @@ from alembic.config import Config
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 
+# What the last run did, for /health: "not_run", "current" or "failed".
+state = "not_run"
+
 
 def run_migrations() -> None:
+    global state
+    state = "failed"
     cfg = Config(os.path.join(_HERE, "alembic.ini"))
     cfg.set_main_option("script_location", os.path.join(_HERE, "alembic"))
     command.upgrade(cfg, "head")
+    state = "current"

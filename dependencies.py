@@ -1475,6 +1475,7 @@ class HealthResponse(BaseModel):
     status: str
     timestamp: str
     database: str
+    migrations: str
     version: str
     deviceIdStandard: str = "serialNumber"
 

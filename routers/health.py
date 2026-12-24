@@ -7,6 +7,7 @@ from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
 
+import migrations
 from dependencies import (
     logger,
     verify_authentication,
@@ -33,8 +34,10 @@ def health_check():
     **No authentication required.**
 
     **Response:**
-    - status: "healthy" or "unhealthy"
+    - status: "healthy", "degraded" (the database upgrade at startup failed, so
+      some requests may fail) or "unhealthy" (no database, with a 500)
     - database: Connection status
+    - migrations: "current", "failed" or "not_run"
     - version: API version
     """
     try:
@@ -44,10 +47,12 @@ def health_check():
         cursor.fetchone()
         conn.close()
 
+        # Still a 200: restarting the container would not fix the migration.
         return {
-            "status": "healthy",
+            "status": "degraded" if migrations.state == "failed" else "healthy",
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "database": "connected",
+            "migrations": migrations.state,
             "version": "1.0.0",
             "deviceIdStandard": "serialNumber",
         }
