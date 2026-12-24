@@ -51,7 +51,7 @@ class FakeConn:
 
 
 ROWS = [
-    ("SERIAL1", "2026-09-01", "Google Chrome", "", 3, 59116.4, 10132.7, 10498.5, '["peimen"]', "2026-09-02 06:00:00+00"),
+    ("SERIAL1", "2026-09-01", "Google Chrome", "", 3, 59116.4, 10132.7, 10498.5, '["jsample"]', "2026-09-02 06:00:00+00"),
     ("SERIAL1", "2026-09-01", "Safari, with comma", "Apple", 0, 1.0, 0.5, 0.5, "[]", "2026-09-02 06:00:00+00"),
 ]
 
@@ -66,7 +66,7 @@ def test_streams_header_and_rows_as_csv(client):
     assert 'usage_history-2026-09-01-2026-10-01.csv' in resp.headers["content-disposition"]
     lines = resp.text.splitlines()
     assert lines[0] == "device_id,date,app_name,publisher,launches,total_seconds,active_seconds,foreground_seconds,users,updated_at"
-    assert lines[1].startswith('SERIAL1,2026-09-01,Google Chrome,,3,59116.4,10132.7,10498.5,"[""peimen""]"')
+    assert lines[1].startswith('SERIAL1,2026-09-01,Google Chrome,,3,59116.4,10132.7,10498.5,"[""jsample""]"')
     assert '"Safari, with comma"' in lines[2]
     assert len(cur.executed) == 1  # under one batch: no second query
     assert "(date, device_id, app_name) > (%s, %s, %s)" in cur.executed[0][0]

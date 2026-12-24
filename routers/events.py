@@ -372,7 +372,7 @@ def _reported_hostnames(payload):
     A client putting its hostname in the serial field is the failure this
     guards against, and the payload carries the hostname separately -- so it is
     detectable by comparison instead of by guessing from the serial's shape.
-    Shape guessing rejected genuine hardware: Lenovo serials like PF520813 and
+    Shape guessing rejected genuine hardware: Lenovo serials like PF000000 and
     the all-letter randomized serials Apple has issued since 2021 are both
     indistinguishable from a hostname by shape alone."""
     names = set()
