@@ -462,13 +462,25 @@ def assert_auth_enabled_for_prod() -> None:
 #                       messages; it never reaches per-device endpoints,
 #                       event payloads, admin or writes
 #
-# Legacy credentials (shared passphrase, internal secret, managed identity)
-# are granted ALL scopes for backward compatibility, so nothing in the fleet
-# breaks. Only per-client API keys are scope-limited; migrate callers onto
-# scoped keys over time, then retire the shared passphrase.
+# The internal secret and managed identity are granted ALL scopes. The shared
+# client passphrase reads and sends, plus the few scheduled-job requests in
+# PASSPHRASE_JOB_REQUESTS. Per-client API keys carry only the scopes they were
+# made with; move callers onto them, then retire the shared passphrase.
 
 ALL_SCOPES = ("read", "ingest", "admin", "usage_aggregate", "inventory_export")
 API_KEY_PREFIX = "rm"
+
+# What the shared client passphrase may do. "passphrase_jobs" is not in
+# ALL_SCOPES, so no API key can be made with it.
+PASSPHRASE_SCOPES = ("read", "ingest", "usage_aggregate", "inventory_export", "passphrase_jobs")
+
+# Admin requests that scheduled jobs still make with the passphrase. Remove each
+# one when its job has an API key of its own.
+PASSPHRASE_JOB_REQUESTS = (
+    ("GET", re.compile(r"/api/v1/admin/usage-history/(export|integrity)")),
+    ("PUT", re.compile(r"/api/v1/inventory-state")),
+    ("PATCH", re.compile(r"/api/v1/device/[^/]+/(archive|unarchive)")),
+)
 
 
 def _required_scope(method: str, path: str) -> str:
@@ -504,7 +516,8 @@ INVENTORY_EXPORT_PATHS = frozenset({
 
 def _accepted_scopes(method: str, path: str) -> tuple:
     """Every scope that satisfies a request: the required one, plus
-    inventory_export on the export lists."""
+    inventory_export on the export lists and passphrase_jobs on the
+    scheduled-job requests."""
     required = _required_scope(method, path)
     if (
         required == "read"
@@ -512,6 +525,11 @@ def _accepted_scopes(method: str, path: str) -> tuple:
         and path.rstrip("/") in INVENTORY_EXPORT_PATHS
     ):
         return (required, "inventory_export")
+    if required == "admin" and any(
+        method == job_method and job_path.fullmatch(path)
+        for job_method, job_path in PASSPHRASE_JOB_REQUESTS
+    ):
+        return (required, "passphrase_jobs")
     return (required,)
 
 
@@ -924,9 +942,10 @@ async def verify_authentication(
     3. API Key: X-API-Key (per-client, scope-limited).
     3.5 OIDC bearer: Authorization: Bearer <jwt> (federated SSO, IdP-agnostic,
        scope-limited via IdP roles) -- secretless; inert until configured.
-    4. Passphrase: X-API-PASSPHRASE / X-Client-Passphrase (clients, functions) -- legacy, full access.
+    4. Passphrase: X-API-PASSPHRASE / X-Client-Passphrase (clients, functions) -- read and send, no admin.
 
-    Legacy credentials receive ALL scopes for backward compatibility; per-client
+    The internal secret and managed identity receive ALL scopes; the passphrase
+    receives PASSPHRASE_SCOPES; per-client
     API keys carry only their granted scopes. This keeps the deployed fleet
     working while callers migrate onto scoped keys.
     """
@@ -1047,7 +1066,7 @@ async def verify_authentication(
                     status_code=401, detail="Invalid or unaccepted bearer token"
                 )
 
-    # Method 4: Passphrase (Windows/macOS clients, alert functions) -- legacy, full access.
+    # Method 4: Passphrase (Windows/macOS clients, alert functions) -- read and send, no admin.
     # Note: `auth is None` (not elif) so a failed-but-accompanied API key above
     # falls through to the passphrase instead of locking the fleet out.
     if auth is None and (x_api_passphrase or x_client_passphrase):
@@ -1094,7 +1113,7 @@ async def verify_authentication(
             "method": "passphrase",
             "user_agent": user_agent,
             "client_ip": client_host,
-            "scopes": list(ALL_SCOPES),
+            "scopes": list(PASSPHRASE_SCOPES),
         }
 
     if auth is None:

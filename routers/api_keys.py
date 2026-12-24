@@ -2,9 +2,8 @@
 Admin endpoints for managing per-client API keys.
 
 All routes live under ``/admin`` so the central scope gate in
-``verify_authentication`` requires the ``admin`` scope. A holder of the legacy
-shared passphrase (full access) can mint the first keys, avoiding any
-chicken-and-egg bootstrap problem.
+``verify_authentication`` requires the ``admin`` scope. Make the first key with
+the internal secret; the shared passphrase cannot manage keys.
 """
 
 import json

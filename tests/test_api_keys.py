@@ -192,16 +192,51 @@ def test_invalid_api_key_is_401(monkeypatch):
     assert c.get("/data", headers={"X-API-Key": bad}).status_code == 401
 
 
-def test_legacy_passphrase_keeps_full_access(monkeypatch):
+def test_passphrase_reads_and_sends_but_is_no_admin(monkeypatch):
     monkeypatch.setattr(dependencies, "DISABLE_AUTH", False)
-    monkeypatch.setattr(dependencies, "REPORTMATE_PASSPHRASE", "legacy-secret")
+    monkeypatch.setattr(dependencies, "REPORTMATE_PASSPHRASE", "shared-secret")
     c = _client()
-    h = {"X-Client-Passphrase": "legacy-secret"}
-    # Legacy credential is granted ALL scopes -> read, ingest, admin all pass.
+    h = {"X-Client-Passphrase": "shared-secret"}
     assert c.get("/data", headers=h).status_code == 200
     assert c.post("/data", headers=h).status_code == 200
-    assert c.delete("/data/1", headers=h).status_code == 200
-    assert c.get("/admin/thing", headers=h).status_code == 200
+    assert c.delete("/data/1", headers=h).status_code == 403
+    assert c.get("/admin/thing", headers=h).status_code == 403
+
+
+@pytest.mark.parametrize(
+    "method,path,allowed",
+    [
+        ("GET", "/api/v1/devices", True),
+        ("GET", "/api/v1/hardware", True),
+        ("GET", "/api/v1/applications/usage/aggregate", True),
+        ("POST", "/api/v1/events", True),
+        ("GET", "/api/v1/admin/usage-history/export", True),
+        ("GET", "/api/v1/admin/usage-history/integrity", True),
+        ("PUT", "/api/v1/inventory-state", True),
+        ("PATCH", "/api/v1/device/SERIAL1/archive", True),
+        ("PATCH", "/api/v1/device/SERIAL1/unarchive", True),
+        ("DELETE", "/api/v1/device/SERIAL1", False),
+        ("DELETE", "/api/v1/device/SERIAL1/archive", False),
+        ("PATCH", "/api/v1/device/a/b/archive", False),
+        ("PUT", "/api/v1/settings", False),
+        ("GET", "/api/v1/admin/api-keys", False),
+        ("POST", "/api/v1/admin/api-keys", False),
+        ("DELETE", "/api/v1/admin/api-keys/x", False),
+        ("GET", "/api/v1/admin/orphans", False),
+        ("DELETE", "/api/v1/admin/orphans", False),
+        ("DELETE", "/api/v1/admin/usage-history/cleanup", False),
+        ("POST", "/api/v1/admin/usage-history/reset-baseline", False),
+        ("POST", "/api/v1/admin/installs/reclassify", False),
+    ],
+)
+def test_what_the_passphrase_reaches(method, path, allowed):
+    accepted = dependencies._accepted_scopes(method, path)
+    assert any(s in dependencies.PASSPHRASE_SCOPES for s in accepted) is allowed
+
+
+def test_no_key_can_carry_the_job_scope():
+    assert "passphrase_jobs" not in dependencies.ALL_SCOPES
+    assert "admin" not in dependencies.PASSPHRASE_SCOPES
 
 
 # ----- inventory_export ----------------------------------------------------
