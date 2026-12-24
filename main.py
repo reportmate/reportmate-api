@@ -63,9 +63,9 @@ async def lifespan(app: FastAPI):
     """Application lifespan: bring the schema to head on startup.
 
     Runs Alembic migrations (versioned, idempotent) before serving traffic,
-    replacing the former ad-hoc startup DDL. Migration failure is logged but
-    non-fatal so the app can still start (and serve reads) if a migration
-    cannot be applied — the readiness probe remains the source of truth for
+    replacing the former ad-hoc startup DDL. Migration failure is logged and
+    reported by /health but non-fatal, so the app can still start (and serve
+    reads) if a migration cannot be applied — the readiness probe remains the source of truth for
     whether the database is usable.
     """
     # Refuse to boot with authentication disabled in a production deployment.
