@@ -79,6 +79,20 @@ def _run_retention_purge():
 _NUL_ESCAPE = b"\\u0000"
 
 
+# Marks the usage in a submission as stored, separately from the submission itself.
+USAGE_MARKER_PREFIX = "usage:"
+
+
+def _claim_key(cursor, key, serial_number) -> bool:
+    """Insert an idempotency key; False when it is already stored."""
+    cursor.execute(
+        """INSERT INTO idempotency_keys (key, device_id)
+           VALUES (%s, %s) ON CONFLICT (key) DO NOTHING RETURNING key""",
+        (key, serial_number),
+    )
+    return cursor.fetchone() is not None
+
+
 def _strip_nul(value):
     """Remove NUL code points from every string in a decoded payload.
 
@@ -989,29 +1003,30 @@ async def submit_events(request: Request):
 
         # Idempotency: a client retrying the same submission (network flap,
         # timeout after the server processed but before the client saw the
-        # response) sends the same Idempotency-Key. The atomic insert loses
-        # the conflict exactly once; replays are acknowledged without
-        # reprocessing. The key row commits with the submission, so a failed
-        # submission rolls its key back and the retry processes normally.
-        idempotency_key = request.headers.get("Idempotency-Key")
-        if idempotency_key:
-            cursor.execute(
-                """INSERT INTO idempotency_keys (key, device_id)
-                   VALUES (%s, %s) ON CONFLICT (key) DO NOTHING RETURNING key""",
-                (idempotency_key[:200], serial_number),
+        # response) sends the same Idempotency-Key. The key is stored by the
+        # final commit, so it only exists once everything else is stored: a
+        # submission that failed part-way is processed again on retry. Module
+        # upserts can safely repeat. Usage totals accumulate, so they carry a
+        # marker of their own (see USAGE_MARKER_PREFIX).
+        idempotency_key = (request.headers.get("Idempotency-Key") or "")[:200]
+
+        def acknowledge_replay():
+            conn.rollback()
+            conn.close()
+            logger.info(
+                f"Duplicate submission for {serial_number} (Idempotency-Key replay); acknowledged without reprocessing"
             )
-            if cursor.fetchone() is None:
-                conn.rollback()
-                conn.close()
-                logger.info(
-                    f"Duplicate submission for {serial_number} (Idempotency-Key replay); acknowledged without reprocessing"
-                )
-                return {
-                    "status": "duplicate",
-                    "idempotent": True,
-                    "serialNumber": serial_number,
-                    "message": "Submission with this Idempotency-Key was already processed",
-                }
+            return {
+                "status": "duplicate",
+                "idempotent": True,
+                "serialNumber": serial_number,
+                "message": "Submission with this Idempotency-Key was already processed",
+            }
+
+        if idempotency_key:
+            cursor.execute("SELECT 1 FROM idempotency_keys WHERE key = %s", (idempotency_key,))
+            if cursor.fetchone() is not None:
+                return acknowledge_replay()
 
         # 1. UPSERT device record
         try:
@@ -1173,12 +1188,11 @@ async def submit_events(request: Request):
                     # so daily totals reflect the full day, not just the last
                     # collection window.
                     #
-                    # Idempotency caveat: an HTTP retry that re-sends the same
-                    # payload will double-count. Mitigated by:
+                    # Idempotency caveat: a client that re-sends the same usage
+                    # without an Idempotency-Key will double-count. Mitigated by:
                     #   (a) Mac marks sessions transmitted=true on 200 OK before
                     #       deleting, so the same session shouldn't be re-sent.
                     #   (b) /events is rate-limited to 30/min per client.
-                    # Long-term fix: payload-level transmission_id dedup (TODO).
                     if module_name == 'applications' and isinstance(module_data, dict):
                         daily_history = module_data.get('dailyUsageHistory', [])
                         if daily_history and _usage_client_too_old(client_version, platform):
@@ -1194,6 +1208,11 @@ async def submit_events(request: Request):
                                 user_agent=request.headers.get("user-agent"),
                                 identity=extract_ingest_identity(payload),
                             )
+                            daily_history = []
+                        if daily_history and idempotency_key and not _claim_key(
+                            cursor, USAGE_MARKER_PREFIX + idempotency_key, serial_number
+                        ):
+                            # An earlier attempt stored this usage and failed later on.
                             daily_history = []
                         if daily_history:
                             try:
@@ -1434,6 +1453,8 @@ async def submit_events(request: Request):
                 logger.debug(f"Superseded {cursor.rowcount} installs event(s) for device {serial_number}")
 
         for event in payload_events:
+            # One refused event must not discard the ones stored before it.
+            cursor.execute("SAVEPOINT store_event")
             try:
                 event_type = event.get('eventType', 'info').lower()  # Normalize to lowercase
                 message = event.get('message', 'Event from device')
@@ -1508,13 +1529,14 @@ async def submit_events(request: Request):
                 
             except Exception as event_error:
                 logger.error(f"Failed to store event: {event_error}")
-                conn.rollback()
+                cursor.execute("ROLLBACK TO SAVEPOINT store_event")
                 continue
         
         # 4. ONLY create a system event if NO events were sent in payload
         # This prevents generic "Data collection" messages when client sends better events
         # SPECIAL CASE: Never create fallback 'info' events when installs module is present
         if events_stored == 0 and not has_installs_module:
+            cursor.execute("SAVEPOINT store_event")
             try:
                 collection_message = f"Data collection: {collection_type} ({len(modules_processed)} modules)"
                 
@@ -1555,7 +1577,7 @@ async def submit_events(request: Request):
                     logger.warning(f"Failed to broadcast fallback event: {broadcast_error}")
             except Exception as system_event_error:
                 logger.error(f"Failed to create system event: {system_event_error}")
-                conn.rollback()
+                cursor.execute("ROLLBACK TO SAVEPOINT store_event")
         elif has_installs_module and events_stored == 0:
             logger.warning(f"[WARN] INSTALLS MODULE PRESENT but NO events sent - this should not happen! Device: {serial_number}")
         else:
@@ -1573,6 +1595,11 @@ async def submit_events(request: Request):
                 EXCLUDED.last_accepted_at
             )
         """, (serial_number,))
+
+        # Two copies of one submission can arrive together. The insert waits for
+        # the other to finish, and the loser drops its events.
+        if idempotency_key and not _claim_key(cursor, idempotency_key, serial_number):
+            return acknowledge_replay()
 
         conn.commit()
 
