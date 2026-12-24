@@ -10,11 +10,12 @@ presents it as ``Authorization: Bearer`` with no stored secret on the machine.
 from fastapi import APIRouter
 
 import oidc_auth
+from response_schemas import AuthConfigResponse, documented
 
 router = APIRouter(tags=["auth"])
 
 
-@router.get("/auth/config")
+@router.get("/auth/config", responses=documented(AuthConfigResponse))
 def auth_config():
     """Which credentials this deployment accepts, and the OIDC details a
     client needs to mint a bearer token for it."""

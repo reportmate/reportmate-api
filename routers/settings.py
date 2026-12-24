@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict
 
+from response_schemas import SettingsResponse, documented
 from dependencies import (
     cache_get, cache_set, get_db_connection, invalidate_caches, load_sql,
     logger, verify_authentication,
@@ -143,7 +144,12 @@ def _installs_visibility(value: Any, has_data: Optional[bool]) -> Dict[str, Any]
     return {"setting": setting, "hasData": has_data, "show": show}
 
 
-@router.get("/settings", dependencies=[Depends(verify_authentication)], tags=["settings"])
+@router.get(
+    "/settings",
+    dependencies=[Depends(verify_authentication)],
+    responses=documented(SettingsResponse),
+    tags=["settings"],
+)
 def get_settings():
     """Return the org-scoped settings document.
 
