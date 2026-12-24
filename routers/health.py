@@ -1,10 +1,10 @@
 """
-Health, root, and WebSocket negotiate endpoints.
+Health and root endpoints.
 """
 
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 
 import migrations
@@ -13,15 +13,7 @@ from dependencies import (
     verify_authentication,
     get_db_connection,
     HealthResponse,
-    WEBPUBSUB_AVAILABLE,
-    EVENTS_CONNECTION,
-    WEB_PUBSUB_HUB,
 )
-
-try:
-    from azure.messaging.webpubsubservice import WebPubSubServiceClient
-except ImportError:
-    WebPubSubServiceClient = None
 
 router = APIRouter(tags=["health"])
 
@@ -111,62 +103,6 @@ def readiness():
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "database": "connected",
     }
-
-
-@router.get("/negotiate", dependencies=[Depends(verify_authentication)], tags=["health"])
-def signalr_negotiate(device: str = Query(default="dashboard")):
-    """
-    SignalR/WebPubSub negotiate endpoint.
-
-    Generates a client access token for Azure Web PubSub connection. The token
-    grants a live view of the fleet event stream, so callers must authenticate;
-    the dashboard reaches this through the BFF proxy, which supplies the
-    internal secret.
-    """
-    if not WEBPUBSUB_AVAILABLE:
-        logger.warning("Azure Web PubSub SDK not available, falling back to mock")
-        return {
-            "url": "wss://reportmate-signalr.webpubsub.azure.com/client/hubs/events",
-            "accessToken": None,
-            "error": "WebPubSub SDK not installed",
-        }
-
-    if not EVENTS_CONNECTION:
-        logger.warning("EVENTS_CONNECTION not configured, SignalR unavailable")
-        return {
-            "url": None,
-            "accessToken": None,
-            "error": "EVENTS_CONNECTION not configured",
-        }
-
-    try:
-        service = WebPubSubServiceClient.from_connection_string(
-            connection_string=EVENTS_CONNECTION, hub=WEB_PUBSUB_HUB
-        )
-
-        token_response = service.get_client_access_token(
-            user_id=device,
-            minutes_to_expire=60,
-            roles=["webpubsub.joinLeaveGroup.events"],
-        )
-
-        logger.info(f"Generated WebPubSub token for client: {device}")
-
-        return {
-            "url": token_response.get("url"),
-            "accessToken": token_response.get("token"),
-            "expiresOn": (
-                datetime.now(timezone.utc) + timedelta(minutes=60)
-            ).isoformat(),
-        }
-
-    except Exception as e:
-        logger.error(f"Failed to generate WebPubSub token: {e}", exc_info=True)
-        return {
-            "url": None,
-            "accessToken": None,
-            "error": f"Token generation failed: {str(e)}",
-        }
 
 
 @router.get(

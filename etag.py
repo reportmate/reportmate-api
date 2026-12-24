@@ -22,6 +22,9 @@ class ETagMiddleware(BaseHTTPMiddleware):
             return response
         if not request.url.path.startswith("/api/v1/"):
             return response
+        # A stream never ends, so reading it here would hold it back for ever.
+        if response.headers.get("content-type", "").startswith("text/event-stream"):
+            return response
 
         body = b""
         async for chunk in response.body_iterator:

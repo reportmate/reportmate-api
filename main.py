@@ -19,6 +19,7 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from starlette.exceptions import HTTPException
 
+import event_stream
 from authz import audit_admin_writes
 from etag import ETagMiddleware
 from pagination import PAGINATION_HEADERS
@@ -38,6 +39,7 @@ from routers import (
     admin,
     api_keys,
     devices,
+    event_stream as event_stream_router,
     events,
     fleet,
     health,
@@ -78,7 +80,10 @@ async def lifespan(app: FastAPI):
         logger.error(f"[STARTUP] Migrations failed: {e}")
     # Fill the dashboard insights cache in the background; startup does not wait.
     insights.start_warmup()
+    if event_stream.ENABLED:
+        event_stream.hub.start()
     yield
+    await event_stream.hub.stop()
     insights.stop_warmup()
     # Drain the connection pool on shutdown.
     close_db_pool()
@@ -223,6 +228,7 @@ for _router_mod in (
     management_profiles,
     fleet,
     events,
+    event_stream_router,
     statistics,
     admin,
     settings,
@@ -311,7 +317,7 @@ async def root():
             "modules": "/api/v1/{module}",
             "events": "/api/v1/events",
             "events_submit": "/api/v1/events (POST)",
-            "negotiate": "/api/v1/negotiate",
+            "events_stream": "/api/v1/events/stream",
             "dashboard": "/api/v1/dashboard",
             "dashboard_insights": "/api/v1/dashboard/insights",
         },

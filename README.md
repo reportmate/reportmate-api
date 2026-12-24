@@ -137,6 +137,21 @@ The Directory Services card uses the Identity report's Directory Services classi
 
 These environment variables tune it: `INSIGHTS_CACHE_TTL_SECONDS` (300), `INSIGHTS_ERROR_TTL_SECONDS` (60), `INSIGHTS_REFRESH_INTERVAL_SECONDS` (240), `INSIGHTS_REFRESH_STAGGER_SECONDS` (1), `INSIGHTS_BACKGROUND_REFRESH` (true), `INSIGHTS_WARM_DELAY_SECONDS` (15), `INSIGHTS_STATEMENT_TIMEOUT_SECONDS` (20), `INSIGHTS_CONCURRENCY` (3, capped at a quarter of `DB_POOL_MAX`, which bounds on-demand computations) and `INSIGHTS_CACHE_MAX_ENTRIES` (256).
 
+## Change stream
+
+Off by default. With `EVENT_STREAM_ENABLED=true`, `GET /api/v1/events/stream` is a server-sent events stream that says when a device report has been stored. It needs the same sign-in as the other read routes and carries no data: `hello` on connect, `change` when there is something new, `ping` as a heartbeat. A client fetches what changed from the normal endpoints and should keep polling as a fallback.
+
+Ingest sends a PostgreSQL `NOTIFY` in its own transaction, and each API process holds one extra database connection, outside the pool, to `LISTEN`. A viewer on one worker or container therefore hears about reports stored by another. `LISTEN` needs a direct or session-mode connection; it does not work through a transaction-mode connection pooler.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `EVENT_STREAM_ENABLED` | `false` | Turn the stream on |
+| `EVENT_STREAM_MAX_CONNECTIONS` | 200 | Open streams per process |
+| `EVENT_STREAM_MAX_PER_VIEWER` | 5 | Open streams per person or key, per process |
+| `EVENT_STREAM_HEARTBEAT_SECONDS` | 15 | Keeps idle connections from being cut |
+| `EVENT_STREAM_MAX_SECONDS` | 600 | A stream ends and the client reconnects |
+| `EVENT_STREAM_MIN_INTERVAL_SECONDS` | 10 | Least time between two `change` messages |
+
 ## License
 
 AGPL-3.0. If you self-host this for your own fleet, you're done — use it, change it, run it, that's the whole point.

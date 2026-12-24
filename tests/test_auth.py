@@ -100,22 +100,6 @@ def test_disable_auth_bypasses_everything(client, monkeypatch):
     assert client.get("/protected").status_code == 200
 
 
-def test_negotiate_requires_authentication(client, monkeypatch):
-    # The negotiate endpoint mints Web PubSub tokens for the live fleet event
-    # stream; it must never answer anonymous callers.
-    monkeypatch.setattr(dependencies, "DISABLE_AUTH", False)
-    from fastapi.testclient import TestClient
-
-    from main import app
-
-    api = TestClient(app)
-    assert api.get("/api/v1/negotiate").status_code == 401
-    authed = api.get(
-        "/api/v1/negotiate", headers={"X-Client-Passphrase": "test-passphrase"}
-    )
-    assert authed.status_code != 401
-
-
 def test_invalid_api_key_with_valid_passphrase_falls_through(client, monkeypatch):
     # The deployed Windows client sends both headers when both are configured;
     # a bad or stale API key must not lock out a device presenting a valid
