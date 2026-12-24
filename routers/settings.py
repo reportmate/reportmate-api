@@ -81,6 +81,10 @@ class SettingsDocument(_Lenient):
     security: Optional[Dict[str, Any]] = None
 
 
+# general.showInstalls: whether readers show the Installs section. "auto" shows it
+# once a computer has reported Munki or Cimian.
+_SHOW_INSTALLS = ("auto", "on", "off")
+
 _VALID_SEVERITIES = {"ok", "warning", "danger", "neutral", "unknown"}
 
 
@@ -104,7 +108,39 @@ def _validate_document(doc: Any) -> SettingsDocument:
                     status_code=422,
                     detail=f"Invalid rule severity '{sev}'. Allowed: {sorted(_VALID_SEVERITIES)}",
                 )
+
+    show_installs = (parsed.general or {}).get("showInstalls")
+    if show_installs is not None and show_installs not in _SHOW_INSTALLS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Invalid general.showInstalls '{show_installs}'. Allowed: {list(_SHOW_INSTALLS)}",
+        )
     return parsed
+
+
+def _installs_reported(cursor) -> Optional[bool]:
+    """Whether any computer has reported Munki or Cimian; None when it cannot be told."""
+    try:
+        # Ingestion creates the module tables, so a new database has no installs table.
+        cursor.execute("SELECT to_regclass('installs') IS NOT NULL")
+        if not cursor.fetchone()[0]:
+            return False
+        cursor.execute(load_sql("settings/installs_reported"))
+        return bool(cursor.fetchone()[0])
+    except Exception as e:
+        logger.error(f"Failed to check for installs data: {e}")
+        return None
+
+
+def _installs_visibility(value: Any, has_data: Optional[bool]) -> Dict[str, Any]:
+    """The Installs setting and its result, so every reader follows it the same way.
+    Installs stays visible when it is not known whether there is data."""
+    general = value.get("general") if isinstance(value, dict) else None
+    setting = general.get("showInstalls") if isinstance(general, dict) else None
+    if setting not in _SHOW_INSTALLS:
+        setting = "auto"
+    show = setting == "on" or (setting == "auto" and has_data is not False)
+    return {"setting": setting, "hasData": has_data, "show": show}
 
 
 @router.get("/settings", dependencies=[Depends(verify_authentication)], tags=["settings"])
@@ -113,6 +149,11 @@ def get_settings():
 
     When no document exists yet, returns ``{"exists": false, "value": null}`` so
     the client can trigger first-time onboarding.
+
+    ``installs`` says whether to show the Installs section: ``setting`` is
+    ``general.showInstalls`` from the document (``auto``, ``on`` or ``off``),
+    ``hasData`` is whether any computer has reported Munki or Cimian, and
+    ``show`` is the result.
     """
     cached = cache_get(_CACHE_NS, (_ORG_SCOPE, _ORG_PRINCIPAL))
     if cached is not None:
@@ -126,6 +167,7 @@ def get_settings():
             {"scope": _ORG_SCOPE, "principal": _ORG_PRINCIPAL},
         )
         row = cursor.fetchone()
+        has_installs = _installs_reported(cursor)
         conn.close()
     except HTTPException:
         raise
@@ -148,6 +190,7 @@ def get_settings():
             "updatedAt": updated_at.isoformat() if updated_at else None,
             "updatedBy": updated_by,
         }
+    result["installs"] = _installs_visibility(result["value"], has_installs)
 
     cache_set(_CACHE_NS, result, (_ORG_SCOPE, _ORG_PRINCIPAL))
     return result
