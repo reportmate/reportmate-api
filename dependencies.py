@@ -38,7 +38,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 
-from oidc_auth import verify_oidc_bearer
+from oidc_auth import user_token_presented, verify_oidc_bearer
 
 # Azure Web PubSub for real-time events
 try:
@@ -937,6 +937,7 @@ async def verify_authentication(
     0. Disabled: DISABLE_AUTH=true bypasses auth (development only; guarded
        against production by ``assert_auth_enabled_for_prod`` at startup).
     1. Internal Secret: X-Internal-Secret (BFF/container-to-container) -- legacy, full access.
+       Methods 1 and 2 are passed over when a verifiable bearer token is sent.
     2. Managed Identity: X-MS-CLIENT-PRINCIPAL-ID (Azure Easy Auth) -- legacy, full access.
     3. API Key: X-API-Key (per-client, scope-limited).
     3.5 OIDC bearer: Authorization: Bearer <jwt> (federated SSO, IdP-agnostic,
@@ -960,9 +961,12 @@ async def verify_authentication(
 
     client_host = request.client.host if request.client else None
     auth = None
+    # A verifiable sign-in token outranks the two full-access methods, so the
+    # caller gets the token's roles and nothing more.
+    user_token = user_token_presented(authorization)
 
     # Method 1: Internal Secret (BFF / container-to-container) -- full access.
-    if x_internal_secret:
+    if x_internal_secret and not user_token:
         if not API_INTERNAL_SECRET:
             logger.error(
                 "[ERR] API_INTERNAL_SECRET not configured but client attempted internal secret auth"
@@ -995,7 +999,7 @@ async def verify_authentication(
     # full access. Honoured only behind an explicit opt-in (see the config
     # comment on TRUST_EASYAUTH_PRINCIPAL_HEADER); otherwise the header is
     # attacker-typable and the branch would be a full-scope bypass.
-    elif x_ms_client_principal_id and TRUST_EASYAUTH_PRINCIPAL_HEADER:
+    elif x_ms_client_principal_id and TRUST_EASYAUTH_PRINCIPAL_HEADER and not user_token:
         auth = {
             "method": "managed_identity",
             "principal_id": x_ms_client_principal_id,

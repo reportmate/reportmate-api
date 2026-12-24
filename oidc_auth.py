@@ -113,6 +113,20 @@ def oidc_enabled() -> bool:
     return bool(ENABLE_OIDC_AUTH and OIDC_ISSUERS and OIDC_AUDIENCES)
 
 
+def user_token_presented(authorization: Optional[str]) -> bool:
+    """True when the request carries a bearer token this API can verify.
+
+    Such a request is judged on that token alone: a shared secret or a platform
+    header sent alongside must not give a signed-in person more than their own
+    roles do.
+    """
+    return bool(
+        authorization
+        and authorization.lower().startswith("bearer ")
+        and oidc_enabled()
+    )
+
+
 # ---------------------------------------------------------------------------
 # JWKS / signing-key resolution (isolated so tests can monkeypatch it)
 # ---------------------------------------------------------------------------
