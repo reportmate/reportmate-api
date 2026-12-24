@@ -33,6 +33,7 @@ COPY install_status.py .
 COPY certificate_class.py .
 COPY response_schemas.py .
 COPY dashboard_insights.py .
+COPY device_identity.py .
 COPY routers/ ./routers/
 COPY sql/ ./sql/
 

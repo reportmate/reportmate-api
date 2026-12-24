@@ -6,6 +6,7 @@ The API owns ReportMate's stored device telemetry, events, settings and access c
 
 - [Project overview, authentication and license](../README.md)
 - [Production readiness notes](../PRODUCTION-READINESS.md)
+- [Device credentials](Device-Credentials.md)
 - [Application entry point](../main.py)
 - [OpenAPI export script](../scripts/export_openapi.py)
 

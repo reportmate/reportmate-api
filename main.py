@@ -24,6 +24,7 @@ from etag import ETagMiddleware
 from pagination import PAGINATION_HEADERS
 from metrics import MetricsMiddleware
 from rate_limit import GlobalRateLimitMiddleware
+import device_identity
 from dependencies import (
     assert_auth_enabled_for_prod,
     close_db_pool,
@@ -53,6 +54,7 @@ from routers import (
     system_background,
     system_extensions,
     system_binaries,
+    device_credentials,
 )
 
 # ── Pre-load SQL queries into memory ────────────────────────────
@@ -71,6 +73,7 @@ async def lifespan(app: FastAPI):
     """
     # Refuse to boot with authentication disabled in a production deployment.
     assert_auth_enabled_for_prod()
+    device_identity.validate_config()
     try:
         run_migrations()
         logger.info("[STARTUP] Database migrations at head")
@@ -236,6 +239,7 @@ for _router_mod in (
     system_background,
     system_extensions,
     system_binaries,
+    device_credentials,
 ):
     app.include_router(_router_mod.router, prefix="/api/v1")
 
