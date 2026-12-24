@@ -129,6 +129,26 @@ def _parse_iso(raw: Any) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
+def install_date_with_offset(raw: Any) -> Optional[str]:
+    """The OS install date as ISO-8601 with an explicit UTC offset, or None.
+
+    A client reports the date in the computer's own time zone, and that offset is
+    kept: it is the only record of what the clock on the machine said. Older
+    clients serialise a UTC time without an offset, which reads as local time to
+    anyone who parses it naively, so those are marked as UTC. A value that cannot
+    be parsed is passed through as collected rather than dropped.
+    """
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return str(raw)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.isoformat()
+
+
 # The two agents record their last run in different shapes, and reading only
 # one of them yields None for every device on the other platform -- parity in
 # code and a silent no-op in practice. Cimian carries a sessions[] list with
@@ -3575,6 +3595,9 @@ def get_bulk_system(
                 # installDate moves for a wipe and for a feature update alike; these say
                 # which. None means the client has not reported the field yet, and is not
                 # the same claim as 0, which means the OS has never been upgraded over.
+                # lastInPlaceUpgrade is parsed from the marker's locale-formatted name,
+                # which states no time basis, so it is projected as collected rather
+                # than stamped with a guessed offset.
                 last_in_place_upgrade = (os_info.get('lastInPlaceUpgrade')
                                          or os_info.get('last_in_place_upgrade'))
                 in_place_upgrade_count = os_info.get('inPlaceUpgradeCount')
@@ -3644,7 +3667,7 @@ def get_bulk_system(
                     'locale': locale or None,
                     'timeZone': time_zone or None,
                     'keyboardLayout': keyboard_layouts or None,
-                    'installDate': install_date or None,
+                    'installDate': install_date_with_offset(install_date),
                     'featureUpdate': feature_update or None,
                     'lastInPlaceUpgrade': last_in_place_upgrade or None,
                     'inPlaceUpgradeCount': in_place_upgrade_count,
