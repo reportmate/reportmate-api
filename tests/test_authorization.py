@@ -98,6 +98,26 @@ def status(client, route, headers=None):
     return client.request(method, path, headers=headers or {}, json=body).status_code
 
 
+@pytest.fixture
+def api_key(monkeypatch):
+    """Register a key with the given scopes and return its header."""
+    records = {}
+    monkeypatch.setattr(dependencies, "get_api_key_record", records.get)
+    monkeypatch.setattr(dependencies, "_touch_api_key_last_used", lambda _: None)
+
+    def _make(*scopes):
+        key_id, secret, full = dependencies.generate_api_key()
+        records[key_id] = {
+            "client_id": "job",
+            "key_hash": dependencies._hash_secret(secret),
+            "scopes": list(scopes),
+            "active": True,
+        }
+        return {"X-API-Key": full}
+
+    return _make
+
+
 def allowed(client, route, headers):
     return status(client, route, headers) not in (401, 403)
 
@@ -124,3 +144,79 @@ def test_the_secret_still_works_when_tokens_are_not_configured(client, monkeypat
     monkeypatch.setattr(oidc_auth, "ENABLE_OIDC_AUTH", False)
     headers = {**token([]), **SECRET}
     assert allowed(client, ("DELETE", "/api/v1/device/SERIAL1"), headers)
+
+
+@pytest.mark.parametrize("route", READS + WRITES + ADMIN_READS)
+def test_no_credential_is_refused(client, route):
+    assert status(client, route) == 401
+
+
+@pytest.mark.parametrize("route", READS + WRITES + ADMIN_READS)
+def test_a_wrong_audience_or_expired_token_is_refused(client, route):
+    assert status(client, route, token(["admin"], aud="api://other")) == 401
+    assert status(client, route, token(["admin"], lifetime=-3600)) == 401
+    assert status(client, route, token(["admin"], iss="https://elsewhere")) == 401
+
+
+@pytest.mark.parametrize("route", READS)
+def test_a_user_reads(client, route):
+    assert allowed(client, route, token([]))
+    assert allowed(client, route, token(["user"]))
+
+
+@pytest.mark.parametrize("route", WRITES + ADMIN_READS)
+def test_a_user_cannot_write_or_read_admin_data(client, route):
+    assert status(client, route, token([])) == 403
+    assert status(client, route, token(["user"])) == 403
+    assert status(client, route, token(["reportmate.read"])) == 403
+
+
+@pytest.mark.parametrize("route", READS + WRITES + ADMIN_READS)
+def test_an_admin_is_let_through(client, route):
+    assert allowed(client, route, token(["admin"]))
+
+
+@pytest.mark.parametrize("route", READS)
+def test_an_api_key_reads_only_with_the_scope(client, api_key, route):
+    assert allowed(client, route, api_key("read"))
+    assert status(client, route, api_key("ingest")) == 403
+
+
+@pytest.mark.parametrize("route", WRITES + ADMIN_READS)
+def test_an_api_key_needs_the_admin_scope(client, api_key, route):
+    assert status(client, route, api_key("read", "ingest")) == 403
+    assert allowed(client, route, api_key("read", "admin"))
+
+
+def test_reporting_needs_the_ingest_scope(client, api_key):
+    route = ("POST", "/api/v1/events")
+    assert status(client, route) == 401
+    assert status(client, route, token([])) == 403
+    assert status(client, route, api_key("read")) == 403
+    assert allowed(client, route, api_key("ingest"))
+
+
+@pytest.mark.parametrize("route", [("PUT", "/api/v1/settings"), ADMIN_READS[2]])
+def test_the_passphrase_and_platform_header_cannot_reach_settings(
+    client, monkeypatch, route
+):
+    monkeypatch.setattr(dependencies, "TRUST_EASYAUTH_PRINCIPAL_HEADER", True)
+    assert status(client, route, {"X-Client-Passphrase": "test-passphrase"}) == 403
+    assert status(client, route, {"X-MS-CLIENT-PRINCIPAL-ID": "someone"}) == 403
+
+
+def test_every_write_route_needs_admin():
+    """A new write route must not fall to a lesser scope than admin."""
+    from fastapi.routing import APIRoute
+
+    from tests.test_route_auth import ROUTER_MODULES
+
+    for module in ROUTER_MODULES:
+        for route in module.router.routes:
+            if not isinstance(route, APIRoute):
+                continue
+            for method in route.methods - {"GET", "HEAD", "OPTIONS"}:
+                if (method, route.path) == ("POST", "/events"):
+                    continue
+                scope = dependencies._required_scope(method, "/api/v1" + route.path)
+                assert scope == "admin", f"{method} {route.path} needs only {scope}"
