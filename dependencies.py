@@ -1432,11 +1432,18 @@ class InventorySummary(BaseModel):
     fleet: Optional[str] = None
 
 
+class NetworkSummary(BaseModel):
+    """Trimmed network data returned in bulk responses."""
+
+    hostname: Optional[str] = None
+
+
 class DeviceModules(BaseModel):
     """Device modules container for bulk endpoint."""
 
     system: Optional[SystemModule] = None
     inventory: Optional[InventorySummary] = None
+    network: Optional[NetworkSummary] = None
 
 
 class DeviceInfo(BaseModel):
@@ -1451,6 +1458,8 @@ class DeviceInfo(BaseModel):
     createdAt: Optional[str] = None
     registrationDate: Optional[str] = None
     status: Optional[str] = None
+    archived: Optional[bool] = None
+    archivedAt: Optional[str] = None
     assetTag: Optional[str] = None
     platform: Optional[str] = None
     osName: Optional[str] = None
