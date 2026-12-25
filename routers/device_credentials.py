@@ -177,7 +177,8 @@ def approve_credential(body: ApproveRequest, auth: dict = Depends(require_admin_
         serial = row[0]
         cursor.execute(
             "UPDATE device_credentials SET status = 'approved', approved_at = NOW(), "
-            "approved_by = %s, revoked_at = NULL, revoked_reason = NULL WHERE fingerprint = %s",
+            "approved_by = %s, revoked_at = NULL, revoked_reason = NULL, endorsed_by = NULL "
+            "WHERE fingerprint = %s",
             (actor_for(auth) or auth.get("method"), fingerprint),
         )
         cursor.execute(
@@ -201,6 +202,9 @@ def approve_credential(body: ApproveRequest, auth: dict = Depends(require_admin_
 def revoke_credentials(body: RevokeRequest, auth: dict = Depends(require_admin_principal)):
     """Stop trusting a key, or every key of a serial. Takes effect on the next report.
 
+    Every key the revoked ones endorsed is revoked with them. `alsoRevoked` lists
+    those, and `stillApproved` what the serial numbers concerned still trust.
+
     An enforced serial stays enforced, so it is refused until another key is
     approved or the serial is released.
     """
@@ -214,18 +218,35 @@ def revoke_credentials(body: RevokeRequest, auth: dict = Depends(require_admin_p
     try:
         cursor = conn.cursor()
         cursor.execute(
-            "UPDATE device_credentials SET revoked_at = NOW(), revoked_reason = %s "
-            f"WHERE {column} = %s AND revoked_at IS NULL",
-            (body.reason, value),
+            f"SELECT fingerprint FROM device_credentials WHERE {column} = %s", (value,)
         )
-        revoked = cursor.rowcount
+        named = {row[0] for row in cursor.fetchall()}
+        revoked = device_identity.revoke_keys(cursor, column, value, body.reason)
+        serials = {s for _, s in revoked}
+        remaining = []
+        for concerned in sorted(serials):
+            cursor.execute(
+                "SELECT fingerprint, serial_number, kind FROM device_credentials "
+                "WHERE serial_number = %s AND status = 'approved' AND revoked_at IS NULL "
+                "ORDER BY fingerprint",
+                (concerned,),
+            )
+            remaining += cursor.fetchall()
         conn.commit()
     finally:
         conn.close()
     if not revoked:
         raise HTTPException(status_code=404, detail="No unrevoked key matched")
-    logger.warning("[DEVICE-KEY] Revoked %d key(s) by %s", revoked, column)
-    return {"revoked": revoked}
+    logger.warning("[DEVICE-KEY] Revoked %d key(s) by %s", len(revoked), column)
+    return {
+        "revoked": len(revoked),
+        "alsoRevoked": [
+            {"fingerprint": f, "serialNumber": s} for f, s in sorted(revoked) if f not in named
+        ],
+        "stillApproved": [
+            {"fingerprint": f, "serialNumber": s, "kind": k} for f, s, k in remaining
+        ],
+    }
 
 
 def forget_serial(cursor, serial: str) -> int:

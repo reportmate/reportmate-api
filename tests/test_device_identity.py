@@ -13,7 +13,7 @@ from starlette.datastructures import Headers
 import device_identity
 from tests.device_signing_support import (
     TENANT, TENANT_OID, b64, ec_key, make_ca, make_certificate, now, public_der,
-    rsa_key, sign, signed_headers, trust_json, with_negative_serial,
+    pem, rsa_key, sign, signed_headers, trust_json, with_negative_serial,
 )
 
 BODY = b'{"metadata": {"serialNumber": "ABC123456"}}'
@@ -205,27 +205,75 @@ def test_a_ca_with_a_serial_number_that_is_not_positive_is_still_loaded(configur
     assert verify(signed_headers(BODY, SERIAL, private, certificate))
 
 
+def write_crl(path, authority, serials=(), *, signer=None, next_update=1):
+    builder = (x509.CertificateRevocationListBuilder()
+               .issuer_name(authority[1].subject)
+               .last_update(now() - dt.timedelta(days=30))
+               .next_update(now() + dt.timedelta(days=next_update)))
+    for serial in serials:
+        builder = builder.add_revoked_certificate(
+            x509.RevokedCertificateBuilder().serial_number(serial)
+            .revocation_date(now() - dt.timedelta(days=1)).build())
+    crl = builder.sign(signer or authority[0], hashes.SHA256())
+    path.write_bytes(crl.public_bytes(serialization.Encoding.PEM))
+    time.sleep(0.01)
+    return str(path)
+
+
 def test_the_issuers_revocation_list_is_honoured_and_reread(configure, ca, tmp_path):
     private = ec_key()
     certificate = make_certificate(ca, private, "d")
-    path = tmp_path / "ca.crl"
-
-    def write(serials):
-        builder = (x509.CertificateRevocationListBuilder()
-                   .issuer_name(ca[1].subject)
-                   .last_update(now()).next_update(now() + dt.timedelta(days=1)))
-        for serial in serials:
-            builder = builder.add_revoked_certificate(
-                x509.RevokedCertificateBuilder().serial_number(serial)
-                .revocation_date(now()).build())
-        path.write_bytes(builder.sign(ca[0], hashes.SHA256()).public_bytes(serialization.Encoding.PEM))
-
-    write([])
-    configure(TRUST_JSON=trust_json(ca, revocation_list=str(path)))
+    path = write_crl(tmp_path / "ca.crl", ca)
+    configure(TRUST_JSON=trust_json(ca, revocation_list=path))
     assert verify(signed_headers(BODY, SERIAL, private, certificate))
-    time.sleep(0.01)
-    write([certificate.serial_number])
+    write_crl(tmp_path / "ca.crl", ca, [certificate.serial_number])
     assert refused(signed_headers(BODY, SERIAL, private, certificate)) == "device_certificate_revoked"
+
+
+@pytest.mark.parametrize("fault", ["bad signature", "another CA's", "out of date", "gone", "junk"])
+def test_without_a_current_signed_list_the_certificate_is_refused(configure, ca, tmp_path, fault):
+    private = ec_key()
+    certificate = make_certificate(ca, private, "d")
+    path = tmp_path / "ca.crl"
+    configure(TRUST_JSON=trust_json(ca, revocation_list=write_crl(path, ca)))
+    if fault == "bad signature":
+        write_crl(path, ca, signer=rsa_key())
+    elif fault == "another CA's":
+        write_crl(path, make_ca("Another CA"))
+    elif fault == "out of date":
+        write_crl(path, ca, next_update=-1)
+    elif fault == "gone":
+        path.unlink()
+    else:
+        path.write_text("-----BEGIN nothing")
+    headers = signed_headers(BODY, SERIAL, private, certificate)
+    assert refused(headers) == "device_revocation_unavailable"
+
+
+def test_every_ca_of_an_entry_needs_a_list_it_signed(configure, ca, tmp_path):
+    other = make_ca("Another CA")
+    both = {"ca_certificates": [pem(ca[1]), pem(other[1])]}
+    first = write_crl(tmp_path / "first.crl", ca)
+    second = write_crl(tmp_path / "second.crl", other)
+    with pytest.raises(RuntimeError, match="no revocation list signed by"):
+        configure(TRUST_JSON=trust_json(ca, revocation_list=first, **both))
+    with pytest.raises(RuntimeError, match="bad signature"):
+        forged = write_crl(tmp_path / "forged.crl", ca, signer=other[0])
+        configure(TRUST_JSON=trust_json(ca, revocation_list=forged))
+    configure(TRUST_JSON=trust_json(ca, revocation_list=[first, second], **both))
+    private = ec_key()
+    assert verify(signed_headers(BODY, SERIAL, private, make_certificate(other, private, "d")))
+
+
+def test_two_cas_of_one_name_each_have_their_own_list(configure, tmp_path):
+    old, new = make_ca(), make_ca()
+    lists = [write_crl(tmp_path / "old.crl", old), write_crl(tmp_path / "new.crl", new)]
+    configure(TRUST_JSON=trust_json(
+        old, revocation_list=lists, ca_certificates=[pem(old[1]), pem(new[1])]))
+    for authority in (old, new):
+        private = ec_key()
+        certificate = make_certificate(authority, private, "d")
+        assert verify(signed_headers(BODY, SERIAL, private, certificate))
 
 
 def test_a_bad_second_key_does_not_cost_the_report_its_first(configure, key):

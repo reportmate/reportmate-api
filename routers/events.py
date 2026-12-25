@@ -11,7 +11,7 @@ import zlib
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 
@@ -803,7 +803,9 @@ def get_event_payload(event_id: int):
         raise HTTPException(status_code=500, detail=f"Failed to retrieve event payload: {str(e)}")
 
 @router.post("/events", tags=["events"])
-async def submit_events(request: Request, auth: dict = Depends(verify_authentication)):
+async def submit_events(
+    request: Request, auth: dict = Depends(verify_authentication), response: Response = None
+):
     """
     Submit device events and unified module data.
     
@@ -1057,6 +1059,8 @@ async def submit_events(request: Request, auth: dict = Depends(verify_authentica
                     status_code=verdict.rejected.status_code,
                     detail=verdict.rejected.detail,
                 )
+            if verdict.replaced and response is not None:
+                response.headers[device_identity.RECORDED_HEADER] = device_identity.REPLACED_KEY
             # One device cannot use up another's idempotency key.
             if idempotency_key:
                 idempotency_key = f"{serial_number}:{idempotency_key}"

@@ -53,7 +53,10 @@ One entry per issuer. Nothing is built in.
 - `identity`: the certificate field that names the device: `subject:CN`, `subject:serialNumber`, `san:dns`, `san:uri` or `extension:<oid>`.
 - `identity_is`: `serial` if that field holds the serial number (the certificate alone then says which device it is), otherwise `device-id`.
 - `require`: fields that must have these values. A GUID stored as 16 bytes can be written as a GUID. **If your CA also issues certificates to anybody else's devices, this is what keeps theirs out.**
-- `revocation_list`: an optional CRL file, read again when it changes. If it can no longer be read, that issuer's certificates are refused.
+- `revocation_list`: optional. A CRL file, or a list of files, read again when they change. A file may hold several PEM lists.
+  - **With it, revocation fails closed.** Every CA in the entry needs a list it signed, or the API does not start. A certificate is refused when it is on the list, and also (`device_revocation_unavailable`) while there is no list signed by its CA that is still current: the file is gone or unreadable, the signature is bad, or the list's next update time has passed. Under `record` this only shows as the device's last problem. Publish a new list well before the old one expires, or enforced devices stop reporting.
+  - **Without it, nothing is checked against the CA.** A certificate stays good until it expires, and `revoke` is how to stop one sooner.
+  - A CA listed only so that it can be retired needs a list too.
 
 A certificate must be in date, be marked for client authentication, and not be a CA. Keys may be RSA of 2048 to 4096 bits or ECDSA P-256.
 
@@ -86,10 +89,10 @@ All under `/api/v1/admin/device-credentials`, needing an admin sign-in or admin 
 | `GET /report` | The stage, whether anything is enforced, and for each device: whether it signs, whether it must, since when, waiting keys and the last problem. |
 | `GET` (no suffix) | Every key, with its serial number, issuer and status. |
 | `POST /approve` `{"fingerprint"}` | Trust a key for the serial number it claimed, in place of the others. |
-| `POST /revoke` `{"fingerprint"}` or `{"serialNumber"}`, optional `reason` | Stop trusting. Takes effect on the next report. An enforced serial number stays enforced. |
+| `POST /revoke` `{"fingerprint"}` or `{"serialNumber"}`, optional `reason` | Stop trusting that key, and every key it endorsed, and every key those endorsed. The answer lists them (`alsoRevoked`) and what the serial number still trusts (`stillApproved`). Takes effect on the next report. An enforced serial number stays enforced. |
 | `POST /release` `{"serialNumber"}` | Forget the serial number's keys and history. Revoked keys stay revoked. |
 
-Revoke by serial number after a suspected compromise: a stolen key may have vouched for another.
+A key trusted on another key's word (a second key, or a certificate its device's own key vouched for) is revoked with that key, whether an admin revokes it or its CA's revocation list does. A renewed certificate from the same issuer with the same identity stands on the CA's word, and takes over the keys the old one endorsed, so revoking a superseded certificate does not cost them. After a suspected compromise, check `stillApproved` or revoke by serial number.
 
 A retired device should be archived or revoked. Where certificates carry no revocation address, `revoke` is the only revocation the server knows of.
 
@@ -163,7 +166,7 @@ Because each key's hash is in the text, neither can be swapped, added or removed
 
 Every header the server acts on is covered: the certificate or key, the second key, the timestamp, nonce, server, serial number, `Content-Encoding`, `Idempotency-Key` and `X-Device-Problem`. The two signature headers are the signatures themselves. `X-Device-Uuid`, `X-Device-Name`, `X-Platform` and `X-Client-Version` only label rejected check-ins in the failure list, and are not signed. The passphrase and API key headers authenticate on their own.
 
-`X-Device-Problem` says what went wrong on the client: it cannot sign (`no_key`, `signing_failed`), or it found a key somebody else had made or a file that is not a key, set it aside and made another (`untrusted_key_replaced`). On a report signed by a trusted key it is shown as `client_<label>`. Anywhere else, including from a client that cannot sign at all, it is only a hint: shown as `unverified_client_<label>` beside whatever the server itself found, and it never changes what is enforced. A replaced key is also listed under ingest failures as `device_key_replaced`, because the last problem is overwritten by the next report. The client keeps saying it until a report that carried it is accepted. A server with signing `off` ignores it, so turn the server on before the clients.
+`X-Device-Problem` says what went wrong on the client: it cannot sign (`no_key`, `signing_failed`), or it found a key somebody else had made or a file that is not a key, set it aside and made another (`untrusted_key_replaced`). On a report signed by a trusted key it is shown as `client_<label>`. Anywhere else, including from a client that cannot sign at all, it is only a hint: shown as `unverified_client_<label>` beside whatever the server itself found, and it never changes what is enforced. A replaced key is also listed under ingest failures as `device_key_replaced`, because the last problem is overwritten by the next report. A server that kept the replaced-key label answers with `X-Device-Problem-Recorded: untrusted_key_replaced`, and the client keeps saying it until it sees that answer. A server with signing `off` ignores the label and does not answer it, so nothing is lost by a client being set up first.
 
 Only version 3 of the signed text is accepted. No client that signed an earlier version was released, so there is nothing to carry over: such a signature is treated like any other bad one (noted in `record`, refused once a serial number is enforced or under `require`).
 

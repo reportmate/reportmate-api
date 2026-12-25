@@ -17,8 +17,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 import device_identity
+from tests.test_device_identity import write_crl
 from tests.device_signing_support import (
-    b64, ec_key, make_ca, make_certificate, public_der, rsa_key, sign, signed_headers, trust_json,
+    b64, ec_key, make_ca, make_certificate, pem, public_der, rsa_key, sign, signed_headers, trust_json,
 )
 
 _TEST_DB = os.getenv("TEST_DATABASE_URL")
@@ -623,3 +624,112 @@ def test_an_earlier_signature_version_is_an_ordinary_bad_signature(site, monkeyp
     if mode == "record":
         assert site.device(name)["lastProblem"] == "device_signature_invalid"
         assert not site.keys(name)
+
+
+def _revoked(site, name):
+    return {k["fingerprint"] for k in site.keys(name) if k["status"] == "revoked"}
+
+
+def test_revoking_a_key_revokes_every_key_it_endorsed(site, ca):
+    site.configure("require", APPROVAL="first-use")
+    name, first, own, later = serial(), ec_key(), ec_key(), ec_key()
+    certificate = make_certificate(ca, first, f"id-{name}")
+    assert site.send(name, key=first, certificate=certificate, backup=own).status_code == 200
+    # The endorsed key endorses in turn: a certificate of another identity.
+    second = make_certificate(ca, later, f"new-{name}")
+    assert site.send(name, key=later, certificate=second, backup=own).status_code == 200
+
+    answer = site.admin("revoke", fingerprint=_fingerprint(first)).json()
+    assert answer["revoked"] == 3 and answer["stillApproved"] == []
+    assert {k["fingerprint"] for k in answer["alsoRevoked"]} == {
+        _fingerprint(own), _fingerprint(later)}
+    assert site.send(name, key=own).status_code == 403
+    assert site.send(name, key=later, certificate=second).status_code == 403
+
+
+def test_revoking_an_endorsed_key_leaves_the_one_that_endorsed_it(site, ca):
+    site.configure("require", APPROVAL="first-use")
+    name, first, own = serial(), ec_key(), ec_key()
+    certificate = make_certificate(ca, first, f"id-{name}")
+    assert site.send(name, key=first, certificate=certificate, backup=own).status_code == 200
+    answer = site.admin("revoke", fingerprint=_fingerprint(own)).json()
+    assert answer["alsoRevoked"] == []
+    assert [k["fingerprint"] for k in answer["stillApproved"]] == [_fingerprint(first)]
+
+
+@pytest.mark.parametrize("presented", ["the certificate", "only the endorsed key"])
+def test_a_revocation_list_reaches_the_keys_a_certificate_endorsed(site, ca, tmp_path, presented):
+    path = tmp_path / "ca.crl"
+    lists = write_crl(path, ca)
+    site.configure("require", APPROVAL="first-use", TRUST_JSON=trust_json(ca, revocation_list=lists))
+    name, first, own = serial(), ec_key(), ec_key()
+    certificate = make_certificate(ca, first, f"id-{name}")
+    assert site.send(name, key=first, certificate=certificate, backup=own).status_code == 200
+    write_crl(path, ca, [certificate.serial_number])
+
+    if presented == "the certificate":
+        assert site.send(name, key=first, certificate=certificate).status_code == 403
+    else:
+        assert site.send(name, key=own).status_code == 403
+    assert _revoked(site, name) == {_fingerprint(first), _fingerprint(own)}
+
+
+def test_an_old_certificate_revoked_as_superseded_takes_nothing_with_it(site, ca, tmp_path):
+    path = tmp_path / "ca.crl"
+    lists = write_crl(path, ca)
+    site.configure("require", APPROVAL="first-use", TRUST_JSON=trust_json(ca, revocation_list=lists))
+    name, old_key, new_key, own = serial(), ec_key(), ec_key(), ec_key()
+    old = make_certificate(ca, old_key, f"id-{name}")
+    new = make_certificate(ca, new_key, f"id-{name}")
+    assert site.send(name, key=old_key, certificate=old, backup=own).status_code == 200
+    assert site.send(name, key=new_key, certificate=new, backup=own).status_code == 200
+    write_crl(path, ca, [old.serial_number])
+
+    assert site.send(name, key=own).status_code == 200
+    assert site.send(name, key=new_key, certificate=new).status_code == 200
+
+
+def test_an_out_of_date_list_is_flagged_in_record_and_refused_when_required(site, ca, tmp_path):
+    path = tmp_path / "ca.crl"
+    lists = write_crl(path, ca)
+    site.configure("record", TRUST_JSON=trust_json(ca, revocation_list=lists))
+    name, key = serial(), ec_key()
+    certificate = make_certificate(ca, key, f"id-{name}")
+    write_crl(path, ca, next_update=-1)
+    assert site.send(name, key=key, certificate=certificate).status_code == 200
+    assert site.device(name)["lastProblem"] == "device_revocation_unavailable"
+    site.configure("require", TRUST_JSON=trust_json(ca, revocation_list=lists))
+    assert site.send(name, key=key, certificate=certificate).status_code == 403
+
+
+def test_deleting_one_spelling_of_a_serial_keeps_the_others_keys(site):
+    site.configure("record", APPROVAL="first-use")
+    name, key = serial(), ec_key()
+    assert site.send(name, key=key).status_code == 200
+    other = name.lower()
+    site.query(
+        "INSERT INTO devices (id, device_id, serial_number) VALUES (%s, %s, %s)",
+        other, str(uuid.uuid4()), other)
+
+    delete = "/api/v1/device/{}?confirm=true"
+    assert site.client.delete(delete.format(other), headers=ADMIN).status_code == 200
+    assert [k["status"] for k in site.keys(name)] == ["approved"]
+    assert site.client.delete(delete.format(name), headers=ADMIN).status_code == 200
+    assert site.keys(name) == []
+
+
+def test_only_a_kept_label_is_answered_as_recorded(site):
+    recorded = "X-Device-Problem-Recorded"
+    site.configure("record", APPROVAL="first-use")
+    name, key = serial(), ec_key()
+    assert recorded not in site.send(name, key=key).headers
+    body, headers = _signed(site, name, key, "untrusted_key_replaced")
+    headers["Idempotency-Key"] = ""
+    answer = site.send(name, body=body, headers=headers)
+    assert answer.status_code == 200 and answer.headers[recorded] == "untrusted_key_replaced"
+    site.configure("off")
+    off = site.send(name, headers={"X-Device-Problem": "untrusted_key_replaced"})
+    assert off.status_code == 200 and recorded not in off.headers
+    site.configure("require", APPROVAL="first-use")
+    refused = site.send(serial(), headers={"X-Device-Problem": "untrusted_key_replaced"})
+    assert refused.status_code == 403 and recorded not in refused.headers

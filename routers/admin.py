@@ -271,15 +271,23 @@ def delete_device(serial_number: str, confirm: bool = Query(False)):
         cursor.execute("DELETE FROM events WHERE device_id = %s", (device_id,))
         events_deleted = cursor.rowcount
 
-        # A deleted device that comes back starts over, with no key on record.
-        forget_serial(cursor, device_identity.normalize_serial(serial_number))
-
         cursor.execute("""
             DELETE FROM devices
             WHERE serial_number = %s OR id = %s
+            RETURNING serial_number
         """, (serial_number, serial_number))
 
-        deleted_count = cursor.rowcount
+        deleted = cursor.fetchall()
+        deleted_count = len(deleted)
+
+        # A deleted device that comes back starts over, with no key on record.
+        # Another row spelling the same serial number still relies on its keys.
+        for serial in {device_identity.normalize_serial(row[0]) for row in deleted}:
+            cursor.execute(
+                "SELECT 1 FROM devices WHERE UPPER(TRIM(serial_number)) = %s LIMIT 1", (serial,)
+            )
+            if cursor.fetchone() is None:
+                forget_serial(cursor, serial)
 
         conn.commit()
         conn.close()

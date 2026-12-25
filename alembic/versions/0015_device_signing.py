@@ -24,6 +24,10 @@ _CREDENTIAL_COLUMNS = (
     ("status", "TEXT NOT NULL DEFAULT 'pending'"),
     ("approved_at", "TIMESTAMPTZ"),
     ("approved_by", "TEXT"),
+    ("cert_serial", "TEXT"),
+    ("cert_ca", "TEXT"),
+    # The key whose word this one was trusted on; revoking that one revokes this.
+    ("endorsed_by", "TEXT"),
 )
 _STATE_COLUMNS = (
     ("signing_since", "TIMESTAMPTZ"),
