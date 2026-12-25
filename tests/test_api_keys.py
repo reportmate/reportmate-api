@@ -247,7 +247,7 @@ from dependencies import INVENTORY_EXPORT_PATHS, _accepted_scopes, _enforce_scop
 class _Req:
     def __init__(self, method, path):
         self.method = method
-        self.url = type("U", (), {"path": path})()
+        self.scope = {"path": path}
 
 
 @pytest.mark.parametrize("path", sorted(INVENTORY_EXPORT_PATHS))

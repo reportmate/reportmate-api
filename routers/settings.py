@@ -4,8 +4,8 @@ Org-scoped configuration stored as a single JSONB document. This is the source
 of truth for inventory field mapping and the usage-aware security rules engine,
 shared by the web app and (in future) the native Swift/C# apps.
 
-Role enforcement for writes happens upstream in the Next.js proxy layer (the
-FastAPI tier has no per-user identity); the PUT here trusts the internal secret.
+Writes need an admin sign-in token or an admin API key. The internal secret is
+also accepted; the Next.js proxy that holds it checks the admin role itself.
 """
 
 import json
@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict
 
+from authz import actor_for, require_admin_principal
 from response_schemas import SettingsResponse, documented
 from dependencies import (
     cache_get, cache_set, get_db_connection, invalidate_caches, load_sql,
@@ -30,24 +31,6 @@ CURRENT_SCHEMA_VERSION = 1
 _ORG_SCOPE = "org"
 _ORG_PRINCIPAL = ""
 _CACHE_NS = "settings"
-
-# Auth methods permitted to perform control-plane writes / discovery. Only the
-# trusted Next.js proxy (which enforces the admin role) uses the internal
-# secret; the device-fleet passphrase and managed identities must NOT be able to
-# rewrite org settings or enumerate inventory values.
-_CONTROL_PLANE_METHODS = {"internal_secret", "auth_disabled"}
-
-
-def require_internal_secret(auth: dict = Depends(verify_authentication)):
-    """Allow only internal-service callers (the admin-gated proxy). Rejects the
-    fleet passphrase and managed-identity callers used for device ingestion."""
-    if (auth or {}).get("method") not in _CONTROL_PLANE_METHODS:
-        raise HTTPException(
-            status_code=403,
-            detail="This endpoint requires internal service authentication",
-        )
-    return auth
-
 
 # ── Validation models (permissive: unknown keys are preserved) ──────────────
 # The store is JSONB and the document is meant to evolve, so we validate shape
@@ -202,25 +185,15 @@ def get_settings():
     return result
 
 
-def _clean_actor(value: Optional[str]) -> Optional[str]:
-    """Sanitize the proxy-supplied updater identity before storing/logging:
-    strip CR/LF (log-injection), trim, and bound the length."""
-    if not value:
-        return None
-    cleaned = value.replace("\r", "").replace("\n", "").strip()
-    return cleaned[:255] or None
-
-
 @router.put("/settings", tags=["settings"])
 async def put_settings(
     request: Request,
-    auth: dict = Depends(require_internal_secret),
+    auth: dict = Depends(require_admin_principal),
     x_updated_by: Optional[str] = Header(None, alias="X-Updated-By"),
 ):
     """Replace the org-scoped settings document.
 
-    Restricted to internal-service callers (the Next.js proxy, which enforces the
-    admin role). The fleet passphrase and managed identities cannot reach this.
+    Needs an admin. The fleet passphrase and managed identities cannot reach this.
     """
     try:
         body = await request.json()
@@ -232,7 +205,7 @@ async def put_settings(
 
     # Persist the (validated) document as-is, preserving any extra fields.
     document = parsed.model_dump(exclude_none=False)
-    actor = _clean_actor(x_updated_by)
+    actor = actor_for(auth, x_updated_by)
 
     try:
         conn = get_db_connection()
@@ -272,14 +245,13 @@ async def put_settings(
     }
 
 
-@router.get("/settings/inventory/discover", dependencies=[Depends(require_internal_secret)], tags=["settings"])
+@router.get("/settings/inventory/discover", dependencies=[Depends(require_admin_principal)], tags=["settings"])
 def discover_inventory_keys(
     include_archived: bool = Query(default=False, description="Include archived devices in discovery"),
 ):
     """Discover the inventory keys present across the fleet, with sample values.
 
-    Restricted to internal-service callers (the admin-gated proxy), since the
-    sample values can expose inventory data. Powers the onboarding wizard's
+    Needs an admin, since the sample values can expose inventory data. Powers the onboarding wizard's
     field-mapping step so admins can map whatever keys their Inventory.yaml emits.
     """
     try:

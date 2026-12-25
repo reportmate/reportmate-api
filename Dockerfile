@@ -23,6 +23,7 @@ COPY migrations.py .
 COPY alembic.ini .
 COPY alembic/ ./alembic/
 COPY oidc_auth.py .
+COPY authz.py .
 COPY etag.py .
 COPY metrics.py .
 COPY pagination.py .

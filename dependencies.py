@@ -38,7 +38,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 
-from oidc_auth import verify_oidc_bearer
+from oidc_auth import user_token_presented, verify_oidc_bearer
 
 # Azure Web PubSub for real-time events
 try:
@@ -392,6 +392,14 @@ def _parse_passphrases(raw: Optional[str]) -> List[str]:
 # future reload would rely on.
 REPORTMATE_PASSPHRASE = os.getenv("REPORTMATE_PASSPHRASE")
 API_INTERNAL_SECRET = os.getenv("API_INTERNAL_SECRET")
+# The internal secret is a full-access credential with no identity behind it. It
+# stays accepted until an operator turns it off, once the dashboard sends each
+# signed-in person's own token and holds an API key for its reads.
+ALLOW_INTERNAL_SECRET = os.getenv("ALLOW_INTERNAL_SECRET", "true").strip().lower() in (
+    "true",
+    "1",
+    "yes",
+)
 AZURE_MANAGED_IDENTITY_HEADER = "X-MS-CLIENT-PRINCIPAL-ID"
 DISABLE_AUTH = os.getenv("DISABLE_AUTH", "false").lower() in ("true", "1", "yes")
 
@@ -534,7 +542,7 @@ def _accepted_scopes(method: str, path: str) -> tuple:
 
 def _enforce_scope(request: Request, scopes) -> None:
     """Raise 403 if the authenticated principal lacks the required scope."""
-    accepted = _accepted_scopes(request.method, request.url.path)
+    accepted = _accepted_scopes(request.method, request.scope["path"])
     required = accepted[0]
     if not any(s in (scopes or []) for s in accepted):
         raise HTTPException(
@@ -867,7 +875,7 @@ def record_ingest_failure(
 
 
 def _is_ingest_request(request: Request) -> bool:
-    return request.method == "POST" and request.url.path.rstrip("/").endswith("/events")
+    return request.method == "POST" and request.scope["path"].rstrip("/").endswith("/events")
 
 
 async def _record_auth_failure(
@@ -937,6 +945,8 @@ async def verify_authentication(
     0. Disabled: DISABLE_AUTH=true bypasses auth (development only; guarded
        against production by ``assert_auth_enabled_for_prod`` at startup).
     1. Internal Secret: X-Internal-Secret (BFF/container-to-container) -- legacy, full access.
+       Ignored when ALLOW_INTERNAL_SECRET is false.
+       Methods 1 and 2 are passed over when a verifiable bearer token is sent.
     2. Managed Identity: X-MS-CLIENT-PRINCIPAL-ID (Azure Easy Auth) -- legacy, full access.
     3. API Key: X-API-Key (per-client, scope-limited).
     3.5 OIDC bearer: Authorization: Bearer <jwt> (federated SSO, IdP-agnostic,
@@ -960,9 +970,12 @@ async def verify_authentication(
 
     client_host = request.client.host if request.client else None
     auth = None
+    # A verifiable sign-in token outranks the two full-access methods, so the
+    # caller gets the token's roles and nothing more.
+    user_token = user_token_presented(authorization)
 
     # Method 1: Internal Secret (BFF / container-to-container) -- full access.
-    if x_internal_secret:
+    if x_internal_secret and ALLOW_INTERNAL_SECRET and not user_token:
         if not API_INTERNAL_SECRET:
             logger.error(
                 "[ERR] API_INTERNAL_SECRET not configured but client attempted internal secret auth"
@@ -995,7 +1008,7 @@ async def verify_authentication(
     # full access. Honoured only behind an explicit opt-in (see the config
     # comment on TRUST_EASYAUTH_PRINCIPAL_HEADER); otherwise the header is
     # attacker-typable and the branch would be a full-scope bypass.
-    elif x_ms_client_principal_id and TRUST_EASYAUTH_PRINCIPAL_HEADER:
+    elif x_ms_client_principal_id and TRUST_EASYAUTH_PRINCIPAL_HEADER and not user_token:
         auth = {
             "method": "managed_identity",
             "principal_id": x_ms_client_principal_id,
@@ -1116,6 +1129,10 @@ async def verify_authentication(
         }
 
     if auth is None:
+        if x_internal_secret and not ALLOW_INTERNAL_SECRET:
+            logger.warning(
+                f"[ERR] X-Internal-Secret presented while ALLOW_INTERNAL_SECRET is off; header ignored (IP: {client_host})"
+            )
         if x_ms_client_principal_id and not TRUST_EASYAUTH_PRINCIPAL_HEADER:
             logger.warning(
                 f"[ERR] X-MS-CLIENT-PRINCIPAL-ID presented without TRUST_EASYAUTH_PRINCIPAL_HEADER enabled; header ignored (IP: {client_host})"
@@ -1134,6 +1151,10 @@ async def verify_authentication(
             status_code=401,
             detail=_authentication_required_detail(),
         )
+
+    # Read by the admin audit record; set before the scope gate so that refused
+    # writes are recorded too.
+    request.state.principal = auth
 
     try:
         _enforce_scope(request, auth.get("scopes", []))
@@ -1855,7 +1876,9 @@ async def broadcast_event(event_data: dict):
 def _authentication_required_detail() -> str:
     """The 401 detail must match what /auth/config advertises: a static header
     list once claimed bearer auth was absent while it was on."""
-    options = ["X-API-Key (per-client)", "X-Client-Passphrase (clients)", "X-Internal-Secret (internal)"]
+    options = ["X-API-Key (per-client)", "X-Client-Passphrase (clients)"]
+    if ALLOW_INTERNAL_SECRET:
+        options.append("X-Internal-Secret (internal)")
     try:
         import oidc_auth
 
