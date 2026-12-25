@@ -78,7 +78,7 @@ Every write except device reporting needs the `admin` scope, checked by the API 
 
 The secret stays accepted by default. To replace it:
 
-1. Configure OIDC above with the audience of the access token your dashboard requests. In Entra, expose a scope such as `access_as_user` on the dashboard's app registration, define an app role with the value `admin` and assign it to your administrators. Set `OIDC_DEFAULT_SCOPES=read` so signed-in people without a role can still read, and require assignment on the enterprise application if not everyone in the tenant should.
+1. Configure OIDC above with the audience of the access token your dashboard requests. In Entra, expose a scope such as `access_as_user` on the dashboard's app registration with `requestedAccessTokenVersion` set to 2 (the token's audience is then the client ID, and its issuer the v2.0 one above), define an app role with the value `admin` and assign it to your administrators. Set `OIDC_DEFAULT_SCOPES=read` so signed-in people without a role can still read, and require assignment on the enterprise application if not everyone in the tenant should.
 2. On the dashboard, set `AZURE_AD_API_SCOPE` to that scope, sign in again, and check that a change made as an administrator shows your name in `admin_audit`.
 3. Create a key with only the `read` scope (`POST /api/v1/admin/api-keys`) and give it to the dashboard as `REPORTMATE_API_KEY`. Requests with a key count against the per-address rate limit, which the secret did not; raise `RATE_LIMIT_IP_PER_MINUTE` if a busy dashboard reaches it.
 4. Move any scheduled job that uses the secret to its own API key, then set `ALLOW_INTERNAL_SECRET=false` on the API.
