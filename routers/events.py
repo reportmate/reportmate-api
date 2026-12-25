@@ -24,6 +24,7 @@ from install_status import (
 )
 from log_tails import stamp_log_summaries as _stamp_log_summaries
 from certificate_class import stamp_certificates as _stamp_certificates
+from response_schemas import EventsResponse, IngestFailuresResponse, documented
 
 from dependencies import (
     broadcast_event, cache_get, cache_set, get_db_connection,
@@ -415,7 +416,12 @@ def _reported_hostnames(payload):
     return names
 
 
-@router.get("/events", dependencies=[Depends(verify_authentication)], tags=["events"])
+@router.get(
+    "/events",
+    dependencies=[Depends(verify_authentication)],
+    responses=documented(EventsResponse),
+    tags=["events"],
+)
 def get_events(
     limit: int = Query(default=100, ge=1, le=1000, description="Maximum number of events to return"),
     offset: int = Query(default=0, ge=0, description="Number of events to skip (for pagination)"),
@@ -529,7 +535,12 @@ def get_events(
         logger.error(f"Failed to get events: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to retrieve events: {str(e)}")
 
-@router.get("/events/failures", dependencies=[Depends(verify_authentication)], tags=["events"])
+@router.get(
+    "/events/failures",
+    dependencies=[Depends(verify_authentication)],
+    responses=documented(IngestFailuresResponse),
+    tags=["events"],
+)
 def get_ingest_failures(
     limit: int = Query(default=100, ge=1, le=1000, description="Maximum number of failures to return"),
     offset: int = Query(default=0, ge=0, description="Number of failures to skip (for pagination)"),
