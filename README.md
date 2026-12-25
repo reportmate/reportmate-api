@@ -152,6 +152,16 @@ Ingest sends a PostgreSQL `NOTIFY` in its own transaction, and each API process 
 | `EVENT_STREAM_MAX_SECONDS` | 600 | A stream ends and the client reconnects |
 | `EVENT_STREAM_MIN_INTERVAL_SECONDS` | 10 | Least time between two `change` messages |
 
+## Database TLS for migrations
+
+The API applies its schema migrations when it starts. That connection checks the database server's certificate against the system trust store. Three settings change it:
+
+- `DB_SSL=false` turns TLS off, for a local database without it.
+- `DB_SSL_ROOT_CERT=/path/to/ca.pem` checks the certificate against that CA bundle. Use it for a managed database whose certificate authority is not in the system store.
+- `DB_SSL_VERIFY=false` keeps the connection encrypted without checking the certificate. Use it only until the CA bundle is in place.
+
+When the migration connection fails, the API still starts, `/api/v1/health` reports `degraded` with `migrations: failed`, and the log has a `[STARTUP] Migrations failed` line with the reason.
+
 ## License
 
 AGPL-3.0. If you self-host this for your own fleet, you're done — use it, change it, run it, that's the whole point.

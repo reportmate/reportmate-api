@@ -31,9 +31,25 @@ def _sqlalchemy_url() -> str:
     return raw.split("?", 1)[0]
 
 
+_OFF = ("false", "0", "no", "disable")
+
+
 def _connect_args() -> dict:
-    db_ssl = os.getenv("DB_SSL", "true").lower() not in ("false", "0", "no", "disable")
-    return {"ssl_context": ssl.create_default_context()} if db_ssl else {}
+    """TLS settings for the migration connection.
+
+    ``DB_SSL=false`` turns TLS off. Otherwise the server certificate is checked
+    against the system trust store, or against ``DB_SSL_ROOT_CERT`` when that
+    names a CA bundle (a managed database whose authority is not in the system
+    store, for example). ``DB_SSL_VERIFY=false`` keeps the connection encrypted
+    without checking the certificate, which is what the API's own connections
+    do; use it only until the CA bundle is in place.
+    """
+    if os.getenv("DB_SSL", "true").lower() in _OFF:
+        return {}
+    if os.getenv("DB_SSL_VERIFY", "true").lower() in _OFF:
+        return {"ssl_context": True}
+    cafile = os.getenv("DB_SSL_ROOT_CERT") or None
+    return {"ssl_context": ssl.create_default_context(cafile=cafile)}
 
 
 def run_migrations_offline() -> None:
