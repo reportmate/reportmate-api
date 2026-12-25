@@ -62,9 +62,10 @@ def test_signed_text_is_the_one_the_clients_build():
     text = device_identity.signed_text(
         b"report", " abc123 ", "1790000000", "00112233445566778899aabbccddeeff",
         "Reports.Example.org", b"primary", b"backup", "GZIP", "key-1",
+        "untrusted_key_replaced",
     )
     assert text == (
-        b"ReportMate-Signature-v2\n"
+        b"ReportMate-Signature-v3\n"
         b"POST\n"
         b"/api/v1/events\n"
         b"845e91831319e89c4d656bdb80c278ac09a7230d61e5dfd2e1b1fbb436ac8917\n"
@@ -75,7 +76,8 @@ def test_signed_text_is_the_one_the_clients_build():
         b"00112233445566778899aabbccddeeff\n"
         b"reports.example.org\n"
         b"986a1b7135f4986150aa5fa0028feeaa66cdaf3ed6a00a355dd86e042f7fb494\n"
-        b"54d00d867758cef816bc4685f58e327b949712b07ebd17c3485f3ffc9e9f5133"
+        b"54d00d867758cef816bc4685f58e327b949712b07ebd17c3485f3ffc9e9f5133\n"
+        b"untrusted_key_replaced"
     )
     alone = device_identity.signed_text(b"report", "ABC123", "1", "n", "s", b"primary")
     assert alone.split(b"\n")[4:6] == [b"identity", b""]

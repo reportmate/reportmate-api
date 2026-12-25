@@ -535,13 +535,91 @@ def test_a_client_that_cannot_sign_says_so(site):
     site.configure("record")
     name = serial()
     assert site.send(name, headers={"X-Device-Problem": "no_key"}).status_code == 200
-    assert site.device(name)["lastProblem"] == "client_no_key"
-    assert site.send(name, key=ec_key(),
-                     headers={"X-Device-Problem": "untrusted_key_replaced"}).status_code == 200
-    assert site.device(name)["lastProblem"] == "client_untrusted_key_replaced"
+    assert site.device(name)["lastProblem"] == "unverified_client_no_key"
     assert site.send(name, headers={"X-Device-Problem": "<script>"}).status_code == 200
     assert site.device(name)["lastProblem"] is None
     site.configure("require")
     refused = site.send(name, headers={"X-Device-Problem": "signing_failed"})
-    assert refused.status_code == 403 and "client_signing_failed" in refused.text
-    assert site.device(name)["lastProblem"] == "client_signing_failed"
+    assert refused.status_code == 403 and "unverified: signing_failed" in refused.text
+    assert site.device(name)["lastProblem"] == "unverified_client_signing_failed"
+
+
+def _signed(site, name, key, problem=""):
+    body = site.body(name)
+    return body, signed_headers(body, name, key, problem=problem)
+
+
+def _alerts(site, name):
+    return site.query(
+        "SELECT detail FROM ingest_failures WHERE detail LIKE %s",
+        f"The client of {name} replaced a key%")
+
+
+def test_a_signed_problem_label_is_shown_as_proved_and_kept(site):
+    site.configure("record", APPROVAL="first-use")
+    name, key = serial(), ec_key()
+    body, headers = _signed(site, name, key, "untrusted_key_replaced")
+    assert site.send(name, body=body, headers=headers).status_code == 200
+    assert site.device(name)["lastProblem"] == "client_untrusted_key_replaced"
+    assert site.send(name, key=key).status_code == 200
+    assert site.device(name)["lastProblem"] is None
+    assert len(_alerts(site, name)) == 1
+
+
+@pytest.mark.parametrize("tamper", ["added", "removed", "changed"])
+def test_the_problem_label_cannot_be_touched_on_the_way(site, tamper):
+    site.configure("require", APPROVAL="first-use")
+    name, key = serial(), ec_key()
+    assert site.send(name, key=key).status_code == 200
+    body, headers = _signed(site, name, key, "" if tamper == "added" else "untrusted_key_replaced")
+    if tamper == "removed":
+        del headers["X-Device-Problem"]
+    else:
+        headers["X-Device-Problem"] = "no_key"
+    refused = site.send(name, body=body, headers=headers)
+    assert refused.status_code == 401 and "does not match" in refused.text
+
+
+def test_an_unproved_label_never_changes_enforcement(site):
+    site.configure("enforce", APPROVAL="first-use", ENFORCE_AFTER_DAYS="0")
+    name, key = serial(), ec_key()
+    assert site.send(name, key=key).status_code == 200
+    assert site.device(name)["enforced"]
+    for label in ("no_key", "signing_failed", "untrusted_key_replaced"):
+        assert site.send(name, headers={"X-Device-Problem": label}).status_code == 403
+        assert site.device(name)["enforced"]
+    assert not _alerts(site, name), "a refused report is sent again by its client"
+    other = serial()
+    assert site.send(other, headers={"X-Device-Problem": "no_key"}).status_code == 200
+    assert not site.device(other)["enforced"]
+
+
+def test_a_replaced_key_waiting_for_approval_is_not_lost(site):
+    site.configure("record", APPROVAL="first-use")
+    name = serial()
+    assert site.send(name, key=ec_key()).status_code == 200
+    body, headers = _signed(site, name, ec_key(), "untrusted_key_replaced")
+    assert site.send(name, body=body, headers=headers).status_code == 200
+    assert site.device(name)["lastProblem"] == (
+        "device_key_pending; unverified_client_untrusted_key_replaced")
+    assert len(_alerts(site, name)) == 1
+
+
+@pytest.mark.parametrize("mode,status", [("record", 200), ("require", 401)])
+def test_an_earlier_signature_version_is_an_ordinary_bad_signature(site, monkeypatch, mode, status):
+    site.configure(mode, APPROVAL="first-use")
+    name, key = serial(), ec_key()
+    body = site.body(name)
+    current = device_identity.signed_text
+
+    def version_2(*args, **kwargs):
+        lines = current(*args, **kwargs).split(b"\n")[:-1]
+        return b"\n".join([b"ReportMate-Signature-v2", *lines[1:]])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(device_identity, "signed_text", version_2)
+        headers = signed_headers(body, name, key)
+    assert site.send(name, body=body, headers=headers).status_code == status
+    if mode == "record":
+        assert site.device(name)["lastProblem"] == "device_signature_invalid"
+        assert not site.keys(name)

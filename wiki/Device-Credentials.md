@@ -144,7 +144,7 @@ The client adds these headers to the report it already sends:
 The signed text is these lines joined with a line feed, with no line feed at the end. Both keys sign the same text:
 
 ```
-ReportMate-Signature-v2
+ReportMate-Signature-v3
 POST
 /api/v1/events
 <SHA-256 of the body exactly as sent, after compression, lower case hex>
@@ -156,11 +156,16 @@ POST
 <server, lower case>
 <SHA-256 of the signing certificate or public key, DER, lower case hex>
 <SHA-256 of the second public key, DER, lower case hex, or none>
+<X-Device-Problem, or none>
 ```
 
 Because each key's hash is in the text, neither can be swapped, added or removed on the way. A second key is trusted only when the first signature names it and the second key has signed too.
 
-Every header the server acts on is covered: the certificate or key, the second key, the timestamp, nonce, server, serial number, `Content-Encoding` and `Idempotency-Key`. The two signature headers are the signatures themselves. `X-Device-Uuid`, `X-Device-Name`, `X-Platform` and `X-Client-Version` only label rejected check-ins in the failure list, and are not signed. `X-Device-Problem` is also unsigned and only a label: a client that is set to sign and cannot (`no_key`, `signing_failed`), or that found a key somebody else had planted and replaced it (`untrusted_key_replaced`), says so, and the report shows it as the last problem. The passphrase and API key headers authenticate on their own.
+Every header the server acts on is covered: the certificate or key, the second key, the timestamp, nonce, server, serial number, `Content-Encoding`, `Idempotency-Key` and `X-Device-Problem`. The two signature headers are the signatures themselves. `X-Device-Uuid`, `X-Device-Name`, `X-Platform` and `X-Client-Version` only label rejected check-ins in the failure list, and are not signed. The passphrase and API key headers authenticate on their own.
+
+`X-Device-Problem` says what went wrong on the client: it cannot sign (`no_key`, `signing_failed`), or it found a key somebody else had made or a file that is not a key, set it aside and made another (`untrusted_key_replaced`). On a report signed by a trusted key it is shown as `client_<label>`. Anywhere else, including from a client that cannot sign at all, it is only a hint: shown as `unverified_client_<label>` beside whatever the server itself found, and it never changes what is enforced. A replaced key is also listed under ingest failures as `device_key_replaced`, because the last problem is overwritten by the next report. The client keeps saying it until a report that carried it is accepted. A server with signing `off` ignores it, so turn the server on before the clients.
+
+Only version 3 of the signed text is accepted. No client that signed an earlier version was released, so there is nothing to carry over: such a signature is treated like any other bad one (noted in `record`, refused once a serial number is enforced or under `require`).
 
 RSA signatures are PKCS #1 v1.5 with SHA-256; ECDSA signatures are SHA-256 in DER form. The algorithm follows from the key. A signature is accepted once, inside the clock window. It does not use TLS client certificates, so any reverse proxy or load balancer can stay in front; its request header limit must fit two certificates (8 KB per header line is enough), and it must pass the request body through unchanged.
 

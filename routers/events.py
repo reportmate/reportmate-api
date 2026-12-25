@@ -1031,11 +1031,14 @@ async def submit_events(request: Request, auth: dict = Depends(verify_authentica
                 cursor, request.headers, raw_body, serial_number, auth["method"]
             )
             conn.commit()
-            for alert in verdict.alerts:
+            alerts = [("device_key_changed", alert) for alert in verdict.alerts]
+            if verdict.replaced:
+                alerts.append(("device_key_replaced", verdict.replaced))
+            for reason, alert in alerts:
                 logger.warning(f"[DEVICE-KEY] {alert}")
                 record_ingest_failure(
                     failure_type="device_key",
-                    reason="device_key_changed",
+                    reason=reason,
                     status_code=verdict.rejected.status_code if verdict.rejected else 200,
                     detail=alert,
                     endpoint=request.url.path,

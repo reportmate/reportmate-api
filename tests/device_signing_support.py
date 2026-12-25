@@ -104,7 +104,7 @@ def b64(data):
 def signed_headers(
     body, serial, key, certificate=None, backup=None,
     timestamp=None, nonce=None, server="reports.example.org",
-    encoding="", idempotency_key="",
+    encoding="", idempotency_key="", problem="",
 ):
     timestamp = str(int(time.time() if timestamp is None else timestamp))
     nonce = nonce or secrets.token_hex(16)
@@ -114,7 +114,7 @@ def signed_headers(
         name, der = "X-Device-Certificate", certificate.public_bytes(serialization.Encoding.DER)
     backup_der = None if backup is None else public_der(backup)
     text = device_identity.signed_text(
-        body, serial, timestamp, nonce, server, der, backup_der, encoding, idempotency_key
+        body, serial, timestamp, nonce, server, der, backup_der, encoding, idempotency_key, problem
     )
     headers = {
         "X-Device-Serial": serial,
@@ -131,4 +131,6 @@ def signed_headers(
         headers["Content-Encoding"] = encoding
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
+    if problem:
+        headers["X-Device-Problem"] = problem
     return headers

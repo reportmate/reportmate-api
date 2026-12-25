@@ -48,7 +48,7 @@ TRUST_JSON = os.getenv("DEVICE_TRUST_JSON", "").strip()
 #: server is not accepted, so it cannot be passed on from one server to another.
 SERVER_NAMES = os.getenv("DEVICE_SERVER_NAMES", "").strip()
 
-SIGNATURE_VERSION = "ReportMate-Signature-v2"
+SIGNATURE_VERSION = "ReportMate-Signature-v3"
 SIGNED_PATH = "/api/v1/events"
 
 CERTIFICATE_HEADER = "X-Device-Certificate"
@@ -63,8 +63,10 @@ SERVER_HEADER = "X-Device-Server"
 # Not signature headers, but the handler acts on them, so they are signed too.
 ENCODING_HEADER = "Content-Encoding"
 IDEMPOTENCY_HEADER = "Idempotency-Key"
-# A label a client adds when it could not sign as set up. Not signed, and like the
-# client version it grants and refuses nothing.
+# A label a client adds when signing did not go as set up. It is a line of the
+# signed text, so on a signed report it cannot be added, changed or removed. A
+# client that cannot sign sends it bare: a hint nobody has proved, shown as such.
+# Like the client version it grants and refuses nothing either way.
 PROBLEM_HEADER = "X-Device-Problem"
 _CLIENT_PROBLEMS = ("no_key", "signing_failed", "untrusted_key_replaced")
 
@@ -119,6 +121,9 @@ class Trust(NamedTuple):
 class Verdict(NamedTuple):
     rejected: Optional[CredentialRejected]
     alerts: List[str]
+    # Kept apart from the alerts: the failure list holds one row per reason for a
+    # while, and this is said only once.
+    replaced: Optional[str] = None
 
 
 # ── Configuration ───────────────────────────────────────────────
@@ -352,6 +357,7 @@ def signed_text(
     backup_key_der: Optional[bytes] = None,
     content_encoding: str = "",
     idempotency_key: str = "",
+    problem: str = "",
 ) -> bytes:
     """What both keys sign.
 
@@ -372,6 +378,7 @@ def signed_text(
             server.lower(),
             hashlib.sha256(key_der).hexdigest(),
             "none" if backup_key_der is None else hashlib.sha256(backup_key_der).hexdigest(),
+            problem.strip() or "none",
         )
     ).encode("utf-8")
 
@@ -615,6 +622,7 @@ def verify(headers, body: bytes, now: Optional[float] = None) -> Proof:
     text = signed_text(
         body, serial, timestamp, nonce, server, primary_der, backup_der,
         _one(headers, ENCODING_HEADER, 32), _one(headers, IDEMPOTENCY_HEADER, 512),
+        _one(headers, PROBLEM_HEADER, 64),
     )
     moment = datetime.fromtimestamp(now, timezone.utc)
     primary = _read_primary(headers, is_certificate, primary_der, text, moment)
@@ -963,11 +971,23 @@ def admit(cursor, headers, body: bytes, serial_number: str, method: str) -> Verd
             problem = rejected
 
     said = (headers.get(PROBLEM_HEADER) or "").strip()
-    said = f"client_{said}" if said in _CLIENT_PROBLEMS else None
+    said = said if said in _CLIENT_PROBLEMS else None
+    # A client reports a replaced key until one report is accepted and then not
+    # again, while the last problem is overwritten by the next report. Keep it
+    # where it lasts, whether or not it could be proved.
+    replaced = None
+    if said == "untrusted_key_replaced" and (signed or (has_credential and not enforced)):
+        proved = "" if signed else " (not verified)"
+        replaced = f"The client of {serial} replaced a key it did not trust{proved}."
 
     if signed:
-        _record(cursor, serial, True, "signature", said)
-        return Verdict(None, alerts)
+        _record(cursor, serial, True, "signature", said and f"client_{said}")
+        return Verdict(None, alerts, replaced)
+
+    # Not proved by a trusted key, so it is named as such and never hides what
+    # the server itself found.
+    hint = said and f"unverified_client_{said}"
+    noted = "; ".join(filter(None, (problem and problem.reason, hint))) or None
 
     if enforced or not has_credential:
         rejected = problem or CredentialRejected(
@@ -976,17 +996,17 @@ def admit(cursor, headers, body: bytes, serial_number: str, method: str) -> Verd
         cursor.execute(
             "UPDATE device_auth_state SET last_problem = %s, last_problem_at = NOW() "
             "WHERE serial_number = %s",
-            (said or rejected.reason, serial),
+            (noted or rejected.reason, serial),
         )
         if said:
             rejected = CredentialRejected(
-                rejected.reason, f"{rejected.detail} The client reported {said}.",
+                rejected.reason, f"{rejected.detail} The client said, unverified: {said}.",
                 rejected.status_code,
             )
         return Verdict(rejected, alerts)
 
-    _record(cursor, serial, False, method, said or (problem.reason if problem else None))
-    return Verdict(None, alerts)
+    _record(cursor, serial, False, method, noted)
+    return Verdict(None, alerts, replaced)
 
 
 def canonical_serial(cursor, serial_number: str) -> str:
