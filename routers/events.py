@@ -1030,6 +1030,8 @@ async def submit_events(request: Request, auth: dict = Depends(verify_authentica
                     status_code=rejected.status_code,
                     detail=rejected.detail,
                 )
+            # Everything below is stored under the same serial that was checked.
+            serial_number = device_identity.canonical_serial(cursor, serial_number, certificate)
 
         # Idempotency: a client retrying the same submission (network flap,
         # timeout after the server processed but before the client saw the

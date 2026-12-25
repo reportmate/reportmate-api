@@ -1133,7 +1133,11 @@ async def verify_authentication(
 
     # Method 5: a device certificate passed on by the proxy, for reports only.
     # The ingest handler then binds it to the reported serial number.
-    if auth is None and _is_ingest_request(request):
+    if (
+        auth is None
+        and request.method == "POST"
+        and request.scope["path"].rstrip("/").endswith("/api/v1/events")
+    ):
         try:
             certificate = device_identity.read_certificate(request.headers)
         except device_identity.CredentialRejected as rejected:

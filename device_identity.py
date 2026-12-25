@@ -73,6 +73,24 @@ def normalize_serial(serial_number: str) -> str:
     return (serial_number or "").strip().upper()
 
 
+def canonical_serial(cursor, serial_number: str, certificate: Optional[Certificate] = None) -> str:
+    """The one spelling of a serial number that a report is stored under.
+
+    A serial already in the database is matched without regard to case or
+    padding and keeps its stored spelling. A new one takes the certificate's
+    spelling when there is a certificate.
+    """
+    cursor.execute(
+        "SELECT serial_number FROM devices WHERE UPPER(TRIM(serial_number)) = %s "
+        "ORDER BY (serial_number = %s) DESC, created_at LIMIT 1",
+        (normalize_serial(serial_number), serial_number),
+    )
+    row = cursor.fetchone()
+    if row:
+        return row[0]
+    return (certificate.serial_number if certificate else serial_number).strip()
+
+
 def parse_subject(subject: str) -> List[Tuple[str, str]]:
     """Split a subject DN into (attribute, value) pairs.
 

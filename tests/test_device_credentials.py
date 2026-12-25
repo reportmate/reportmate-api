@@ -40,8 +40,9 @@ class Cursor:
 
     rowcount = 0
 
-    def __init__(self, bound=None):
+    def __init__(self, bound=None, stored=None):
         self.bound = bound
+        self.stored = stored
         self.queries = []
         self.last = ""
 
@@ -52,6 +53,8 @@ class Cursor:
     def fetchone(self):
         if "FROM device_credentials" in self.last:
             return self.bound
+        if "UPPER(TRIM(serial_number))" in self.last:
+            return (self.stored,) if self.stored else None
         return None
 
     def fetchall(self):
@@ -62,8 +65,8 @@ class Cursor:
 
 
 class Connection:
-    def __init__(self, bound=None):
-        self.cur = Cursor(bound)
+    def __init__(self, bound=None, stored=None):
+        self.cur = Cursor(bound, stored)
 
     def cursor(self):
         return self.cur
@@ -98,8 +101,8 @@ def accept(monkeypatch, failures):
     monkeypatch.setattr(device_identity, "PROXY_SECRET", PROXY_SECRET)
 
 
-def post(monkeypatch, headers, bound=None, payload=PAYLOAD):
-    conn = Connection(bound)
+def post(monkeypatch, headers, bound=None, payload=PAYLOAD, stored=None):
+    conn = Connection(bound, stored)
     monkeypatch.setattr(events_router, "get_db_connection", lambda: conn)
     response = TestClient(app).post("/api/v1/events", json=payload, headers=headers)
     return response, conn.cur
@@ -152,6 +155,36 @@ def test_wrong_passphrase_is_still_refused(monkeypatch, accept):
 
 
 # -- certificate --------------------------------------------------------------
+
+VARIANT = f"  {SERIAL.lower()} "
+
+
+def variant_payload():
+    return {
+        "metadata": {**PAYLOAD["metadata"], "serialNumber": VARIANT},
+        "inventory": {"deviceName": "Lab PC"},
+    }
+
+
+@pytest.mark.parametrize("stored", [SERIAL, None])
+def test_one_spelling_of_the_serial_is_written(monkeypatch, accept, stored):
+    response, cursor = post(
+        monkeypatch, {**PASSPHRASE, **cert_headers()}, payload=variant_payload(), stored=stored
+    )
+    assert response.status_code == 200
+    assert response.json()["serial_number"] == SERIAL
+    writes = [p for q, p in cursor.queries if "INSERT INTO" in q or "UPDATE " in q]
+    assert writes
+    assert not any(VARIANT in (params or ()) for params in writes)
+    assert cursor.written("devices")[0][0] == SERIAL
+    assert cursor.written("inventory")[0][0] == SERIAL
+
+
+def test_a_stored_serial_keeps_its_spelling(monkeypatch, accept):
+    response, cursor = post(monkeypatch, cert_headers(), stored=SERIAL.lower())
+    assert response.status_code == 200
+    assert cursor.written("devices")[0][0] == SERIAL.lower()
+
 
 @pytest.mark.parametrize("extra", [{}, PASSPHRASE])
 def test_verified_certificate_is_bound(monkeypatch, accept, extra):
