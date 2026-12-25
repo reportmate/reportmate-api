@@ -26,8 +26,9 @@ from log_tails import stamp_log_summaries as _stamp_log_summaries
 from certificate_class import stamp_certificates as _stamp_certificates
 from response_schemas import EventsResponse, IngestFailuresResponse, documented
 
+from event_stream import notify_change
 from dependencies import (
-    broadcast_event, cache_get, cache_set, get_db_connection,
+    cache_get, cache_set, get_db_connection,
     load_sql, logger, paginate,
     verify_authentication, VALID_MODULE_NAMES,
     infer_platform, build_os_summary,
@@ -1515,29 +1516,10 @@ async def submit_events(request: Request):
                 cursor.execute("""
                     INSERT INTO events (device_id, event_type, module_id, message, details, timestamp, created_at)
                     VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s)
-                    RETURNING id
                 """, (serial_number, event_type, module_id, message, details_json, collected_at, datetime.now(timezone.utc)))
-                
-                event_row = cursor.fetchone()
-                event_id = event_row[0] if event_row else None
                 
                 events_stored += 1
                 logger.debug(f"Stored {event_type} event for device {serial_number}: {message}")
-                
-                # Broadcast event to connected WebSocket clients
-                # Include the message field so frontend shows proper description immediately
-                try:
-                    await broadcast_event({
-                        "id": str(event_id) if event_id else str(datetime.now(timezone.utc).timestamp()),
-                        "device": serial_number,
-                        "kind": event_type,
-                        "ts": collected_at.isoformat() if hasattr(collected_at, 'isoformat') else str(collected_at),
-                        "message": message,  # Include the formatted message for immediate display
-                        "payload": enhanced_details
-                    })
-                except Exception as broadcast_error:
-                    logger.warning(f"Failed to broadcast event: {broadcast_error}")
-                
             except Exception as event_error:
                 logger.error(f"Failed to store event: {event_error}")
                 cursor.execute("ROLLBACK TO SAVEPOINT store_event")
@@ -1564,28 +1546,10 @@ async def submit_events(request: Request):
                 cursor.execute("""
                     INSERT INTO events (device_id, event_type, message, details, timestamp, created_at)
                     VALUES (%s, 'info', %s, %s::jsonb, %s, %s)
-                    RETURNING id
                 """, (serial_number, collection_message, collection_details, collected_at, datetime.now(timezone.utc)))
-                
-                event_row = cursor.fetchone()
-                event_id = event_row[0] if event_row else None
                 
                 events_stored += 1
                 logger.debug(f"Created fallback system event for device {serial_number}")
-                
-                # Broadcast fallback event to connected WebSocket clients
-                # Include message field for proper display
-                try:
-                    await broadcast_event({
-                        "id": str(event_id) if event_id else str(datetime.now(timezone.utc).timestamp()),
-                        "device": serial_number,
-                        "kind": "info",
-                        "ts": collected_at.isoformat() if hasattr(collected_at, 'isoformat') else str(collected_at),
-                        "message": collection_message,  # Include the formatted message
-                        "payload": {"message": collection_message, "modules": modules_processed}
-                    })
-                except Exception as broadcast_error:
-                    logger.warning(f"Failed to broadcast fallback event: {broadcast_error}")
             except Exception as system_event_error:
                 logger.error(f"Failed to create system event: {system_event_error}")
                 cursor.execute("ROLLBACK TO SAVEPOINT store_event")
@@ -1612,13 +1576,14 @@ async def submit_events(request: Request):
         if idempotency_key and not _claim_key(cursor, idempotency_key, serial_number):
             return acknowledge_replay()
 
+        notify_change(cursor)
         conn.commit()
 
         # Periodic retention: purge old events on ~1% of requests. Runs on a
         # daemon thread with its own connection and a bounded batch, so a
         # large backlog delete never runs inside this request (this endpoint
-        # stays async for the WebPubSub broadcast, and an inline multi-second
-        # DELETE here previously stalled the event loop and health probes).
+        # is async, and an inline multi-second DELETE here previously stalled
+        # the event loop and health probes).
         import random
         if random.random() < 0.01:
             threading.Thread(target=_run_retention_purge, daemon=True).start()

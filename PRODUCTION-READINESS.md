@@ -8,7 +8,7 @@ Status of the FastAPI tier against production hardening, and what remains.
 - **Connection pooling.** `dependencies.py` builds a bounded DBUtils `PooledDB` over pg8000 (`DB_POOL_MIN`, default 2; `DB_POOL_MAX`, default 40, sized to the request threadpool). Connections are returned with a rollback (`reset=True`), and dropped sockets, including a bare `OSError` from a NAT idle drop, are reconnected on borrow through the `failures` list rather than a `SELECT 1` ping, which pg8000 does not support. TCP keepalive holds idle sockets open. `tests/test_db_pool.py` covers it.
 - **Disable-auth is guarded.** When `DISABLE_AUTH` is set, the API logs a prominent security warning at startup, and `assert_auth_enabled_for_prod` refuses to start when `APP_ENV` names a production or staging environment or real auth secrets are configured. It must never be set in production.
 - **Rate limiting, in-memory caching, parameterized SQL, CORS, request validation** are in place. Queries live as `.sql` files under `sql/`.
-- **Live updates use polling.** The dashboard polls for events. The Web PubSub infrastructure has been removed; `/negotiate` remains and only works where `EVENTS_CONNECTION` is set.
+- **Live updates poll, with an optional push.** The dashboard polls. With `EVENT_STREAM_ENABLED=true`, `GET /api/v1/events/stream` (server-sent events) also tells open dashboards when new data is stored, so the event feed refreshes without waiting for the next poll. See "Change stream" in `README.md`.
 
 ## Remaining
 

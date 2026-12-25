@@ -1,6 +1,6 @@
 """Every API route must carry authentication.
 
-The negotiate endpoint shipped unauthenticated because nothing asserted the
+A token-minting endpoint once shipped unauthenticated because nothing asserted the
 router table's auth coverage — scope enforcement lives inside
 verify_authentication, so a route that never depends on it silently bypasses
 the whole model. This walks every APIRoute on every router and requires
@@ -16,6 +16,7 @@ from routers import (
     api_keys,
     auth_config,
     devices,
+    event_stream,
     events,
     fleet,
     health,
@@ -33,7 +34,7 @@ from routers import (
     system_updates,
 )
 
-ROUTER_MODULES = [admin, api_keys, auth_config, devices, events, fleet, health, insights, inventory_state, management_profiles, settings, statistics, system_services, identity_posture, security_vulnerabilities, system_updates,
+ROUTER_MODULES = [admin, api_keys, auth_config, devices, event_stream, events, fleet, health, insights, inventory_state, management_profiles, settings, statistics, system_services, identity_posture, security_vulnerabilities, system_updates,
                   system_background, system_extensions, system_binaries]
 
 # Routes that are anonymous by design. Adding to this list is a deliberate,

@@ -129,11 +129,7 @@ class Connection:
 def _submit(monkeypatch, db, payload):
     import routers.events as events_router
 
-    async def quiet(*args, **kwargs):
-        return None
-
     monkeypatch.setattr(events_router, "get_db_connection", db.connect)
-    monkeypatch.setattr(events_router, "broadcast_event", quiet)
     monkeypatch.setattr(events_router, "record_ingest_failure", lambda **kwargs: None)
     monkeypatch.setattr(events_router, "_usage_client_too_old", lambda *args: False)
     return TestClient(app).post("/api/v1/events", json=payload, headers={**AUTH, "Idempotency-Key": "k1"})

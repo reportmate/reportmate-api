@@ -25,6 +25,7 @@ COPY alembic/ ./alembic/
 COPY oidc_auth.py .
 COPY authz.py .
 COPY etag.py .
+COPY event_stream.py .
 COPY metrics.py .
 COPY pagination.py .
 COPY rate_limit.py .

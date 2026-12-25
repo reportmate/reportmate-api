@@ -8,7 +8,6 @@ This module contains all code shared across router modules:
 - Authentication dependency
 - Pydantic request/response models
 - Utility functions (pagination, platform inference, etc.)
-- WebPubSub real-time broadcasting
 - Rate limiter instance
 """
 
@@ -39,15 +38,6 @@ from slowapi import Limiter
 from slowapi.util import get_remote_address
 
 from oidc_auth import user_token_presented, verify_oidc_bearer
-
-# Azure Web PubSub for real-time events
-try:
-    from azure.messaging.webpubsubservice import WebPubSubServiceClient
-
-    WEBPUBSUB_AVAILABLE = True
-except ImportError:
-    WEBPUBSUB_AVAILABLE = False
-    WebPubSubServiceClient = None
 
 # Per-request correlation id, set by the request-id middleware and surfaced
 # in every log line. Defaults to "-" outside of a request (startup, workers).
@@ -216,6 +206,12 @@ def cache_set(namespace: str, data, key: tuple = ()):
 
     while len(_CACHE) > _CACHE_MAX_ENTRIES:
         _CACHE.popitem(last=False)
+
+
+def cache_drop(namespace: str):
+    """Clear one namespace of cached responses."""
+    for key in [k for k in list(_CACHE) if k[0] == namespace]:
+        _CACHE.pop(key, None)
 
 
 def invalidate_caches():
@@ -1835,42 +1831,6 @@ def canonicalize_app_name(app_name: str) -> str:
 
     normalized = normalize_app_name(raw)
     return normalized if normalized else raw
-
-
-# ---------------------------------------------------------------------------
-# WebPubSub (real-time events)
-# ---------------------------------------------------------------------------
-
-EVENTS_CONNECTION = os.getenv("EVENTS_CONNECTION")
-WEB_PUBSUB_HUB = "events"
-_webpubsub_service = None
-
-
-def get_webpubsub_service():
-    """Get or create a cached WebPubSub service client."""
-    global _webpubsub_service
-    if _webpubsub_service is None and WEBPUBSUB_AVAILABLE and EVENTS_CONNECTION:
-        try:
-            _webpubsub_service = WebPubSubServiceClient.from_connection_string(
-                connection_string=EVENTS_CONNECTION, hub=WEB_PUBSUB_HUB
-            )
-        except Exception as e:
-            logger.error(f"Failed to create WebPubSub service: {e}")
-    return _webpubsub_service
-
-
-async def broadcast_event(event_data: dict):
-    """Broadcast an event to all connected WebSocket clients."""
-    service = get_webpubsub_service()
-    if not service:
-        return
-    try:
-        service.send_to_all(message=event_data, content_type="application/json")
-        logger.debug(
-            f"Broadcast event to WebPubSub: {event_data.get('kind', 'unknown')} for {event_data.get('device', 'unknown')}"
-        )
-    except Exception as e:
-        logger.error(f"Failed to broadcast event: {e}")
 
 
 def _authentication_required_detail() -> str:
