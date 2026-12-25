@@ -17,6 +17,7 @@ from slowapi.util import get_remote_address
 
 from starlette.requests import ClientDisconnect
 
+import device_identity
 from install_status import (
     install_issue_counts as _install_issue_counts,
     run_event_is_moot as _run_event_is_moot,
@@ -801,8 +802,8 @@ def get_event_payload(event_id: int):
         logger.error(f"Failed to get event payload: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to retrieve event payload: {str(e)}")
 
-@router.post("/events", dependencies=[Depends(verify_authentication)], tags=["events"])
-async def submit_events(request: Request):
+@router.post("/events", tags=["events"])
+async def submit_events(request: Request, auth: dict = Depends(verify_authentication)):
     """
     Submit device events and unified module data.
     
@@ -1021,6 +1022,41 @@ async def submit_events(request: Request):
         # upserts can safely repeat. Usage totals accumulate, so they carry a
         # marker of their own (see USAGE_MARKER_PREFIX).
         idempotency_key = (request.headers.get("Idempotency-Key") or "")[:200]
+
+        # A signed report's key must belong to this serial. Decided, and
+        # committed, before anything is written, replays included.
+        if device_identity.enabled():
+            serial_number = device_identity.canonical_serial(cursor, serial_number)
+            verdict = device_identity.admit(
+                cursor, request.headers, raw_body, serial_number, auth["method"]
+            )
+            conn.commit()
+            for alert in verdict.alerts:
+                logger.warning(f"[DEVICE-KEY] {alert}")
+                record_ingest_failure(
+                    failure_type="device_key",
+                    reason="device_key_changed",
+                    status_code=verdict.rejected.status_code if verdict.rejected else 200,
+                    detail=alert,
+                    endpoint=request.url.path,
+                    client_ip=resolve_client_ip(request),
+                    user_agent=request.headers.get("user-agent"),
+                    identity=extract_ingest_identity(payload),
+                )
+            if verdict.rejected:
+                conn.close()
+                logger.warning(
+                    f"Refused report for {serial_number}: {verdict.rejected.reason}"
+                )
+                _reject_ingest(
+                    request, payload,
+                    reason=verdict.rejected.reason,
+                    status_code=verdict.rejected.status_code,
+                    detail=verdict.rejected.detail,
+                )
+            # One device cannot use up another's idempotency key.
+            if idempotency_key:
+                idempotency_key = f"{serial_number}:{idempotency_key}"
 
         def acknowledge_replay():
             conn.rollback()

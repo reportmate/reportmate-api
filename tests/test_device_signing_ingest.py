@@ -1,0 +1,438 @@
+"""Signed reports through POST /events, against a real database.
+
+Runs only when TEST_DATABASE_URL is set; it makes a database of its own next to
+that one and drops it afterwards.
+"""
+
+import gzip
+import json
+import os
+import ssl
+import uuid
+from urllib.parse import urlsplit, urlunsplit
+
+import pytest
+from fastapi.testclient import TestClient
+
+import device_identity
+from tests.device_signing_support import (
+    ec_key, make_ca, make_certificate, rsa_key, signed_headers, trust_json,
+)
+
+_TEST_DB = os.getenv("TEST_DATABASE_URL")
+pytestmark = pytest.mark.skipif(not _TEST_DB, reason="TEST_DATABASE_URL not set")
+
+PASSPHRASE = {"X-Client-Passphrase": "test-passphrase"}
+ADMIN = {"X-Internal-Secret": "test-internal-secret"}
+ADMIN_API = "/api/v1/admin/device-credentials"
+
+
+def _connect(database=None):
+    import pg8000
+
+    url = urlsplit(_TEST_DB)
+    return pg8000.connect(
+        host=url.hostname or "localhost",
+        port=url.port or 5432,
+        database=database or url.path.lstrip("/"),
+        user=url.username or os.getenv("PGUSER"),
+        password=url.password,
+    )
+
+
+@pytest.fixture(scope="module")
+def database():
+    name = f"signing_{uuid.uuid4().hex[:10]}"
+    server = _connect()
+    server.autocommit = True
+    server.cursor().execute(f"CREATE DATABASE {name}")
+    patch = pytest.MonkeyPatch()
+    url = urlsplit(_TEST_DB)
+    patch.setenv("DATABASE_URL", urlunsplit(url._replace(path=f"/{name}")))
+    patch.setenv("DB_SSL", "false")
+    try:
+        from migrations import run_migrations
+
+        run_migrations()
+        conn = _connect(name)
+        cursor = conn.cursor()
+        cursor.execute(
+            "CREATE TABLE devices (id TEXT PRIMARY KEY, device_id TEXT, serial_number TEXT UNIQUE, "
+            "name TEXT, status TEXT, last_seen TIMESTAMPTZ, created_at TIMESTAMPTZ, "
+            "updated_at TIMESTAMPTZ, client_version TEXT, platform TEXT, "
+            "archived BOOLEAN DEFAULT FALSE, archived_at TIMESTAMPTZ)"
+        )
+        cursor.execute(
+            "CREATE TABLE events (id SERIAL PRIMARY KEY, device_id TEXT, event_type TEXT, "
+            "module_id TEXT, message TEXT, details JSONB, timestamp TIMESTAMPTZ, "
+            "created_at TIMESTAMPTZ)"
+        )
+        from routers.admin import _MODULE_TABLES
+
+        for table in _MODULE_TABLES:
+            cursor.execute(f"CREATE TABLE IF NOT EXISTS {table} (device_id TEXT UNIQUE, data JSONB)")
+        conn.commit()
+        conn.close()
+        yield name
+    finally:
+        patch.undo()
+        server.cursor().execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        server.close()
+
+
+@pytest.fixture(scope="module")
+def ca():
+    return make_ca()
+
+
+@pytest.fixture
+def site(database, monkeypatch, ca):
+    import dependencies
+    import main
+    import routers.admin
+    import routers.device_credentials
+    import routers.events
+
+    for module in (dependencies, routers.events, routers.device_credentials, routers.admin):
+        monkeypatch.setattr(module, "get_db_connection", lambda: _connect(database))
+    monkeypatch.setattr(dependencies, "ALLOW_INTERNAL_SECRET", True)
+
+    class Site:
+        client = TestClient(main.app)
+
+        def configure(self, mode, **settings):
+            values = {"MODE": mode, "APPROVAL": "off", "ENFORCE_AFTER_DAYS": "7",
+                      "CLOCK_SKEW_SECONDS": "900", "TRUST_FILE": "",
+                      "TRUST_JSON": trust_json(ca), "SERVER_NAMES": ""}
+            values.update(settings)
+            for name, value in values.items():
+                monkeypatch.setattr(device_identity, name, value)
+            device_identity.validate_config()
+
+        def send(self, serial, key=None, certificate=None, backup=None,
+                 backup_certificate=None, passphrase=True, headers=None, compress=False,
+                 body=None):
+            body = body or self.body(serial)
+            sent = {"Content-Type": "application/json"}
+            if compress:
+                body = gzip.compress(body)
+                sent["Content-Encoding"] = "gzip"
+            if key is not None:
+                sent.update(signed_headers(body, serial, key, certificate, backup,
+                                           backup_certificate))
+            sent.update(headers or {})
+            if passphrase:
+                sent.update(PASSPHRASE)
+            return self.client.post("/api/v1/events", content=body, headers=sent)
+
+        def body(self, serial):
+            return json.dumps({"metadata": {
+                "deviceId": str(uuid.uuid4()), "serialNumber": serial,
+                "platform": "macOS", "collectionType": "Full"}}).encode()
+
+        def query(self, sql, *parameters):
+            conn = _connect(database)
+            cursor = conn.cursor()
+            cursor.execute(sql, parameters)
+            rows = cursor.fetchall() if cursor.description else []
+            conn.commit()
+            conn.close()
+            return rows
+
+        def days_pass(self, serial, days):
+            self.query(
+                "UPDATE device_auth_state SET signing_since = signing_since - "
+                "make_interval(days => %s), last_signed_at = last_signed_at - "
+                "make_interval(days => %s) WHERE serial_number = %s", days, days, serial)
+            self.query(
+                "UPDATE device_credentials SET first_seen_at = first_seen_at - "
+                "make_interval(days => %s) WHERE serial_number = %s", days, serial)
+
+        def device(self, serial):
+            report = self.client.get(f"{ADMIN_API}/report", headers=ADMIN).json()
+            return next(d for d in report["devices"] if d["serialNumber"] == serial)
+
+        def keys(self, serial):
+            found = self.client.get(ADMIN_API, headers=ADMIN).json()["credentials"]
+            return [k for k in found if k["serialNumber"] == serial]
+
+        def admin(self, action, **body):
+            return self.client.post(f"{ADMIN_API}/{action}", json=body, headers=ADMIN)
+
+    yield Site()
+    monkeypatch.undo()
+    device_identity.validate_config()
+
+
+def serial():
+    return "SN" + uuid.uuid4().hex[:10].upper()
+
+
+def reason(site, serial_number):
+    return site.query(
+        "SELECT reason FROM ingest_failures WHERE serial_number = %s ORDER BY id DESC LIMIT 1",
+        serial_number)[0][0]
+
+
+def test_off_ignores_signatures_and_records_nothing(site):
+    site.configure("off")
+    name = serial()
+    assert site.send(name, key=ec_key()).status_code == 200
+    assert site.send(name, key=ec_key(), headers={"X-Device-Signature": "junk"}).status_code == 200
+    assert site.send(name, key=ec_key(), passphrase=False).status_code == 401
+    assert site.keys(name) == []
+    assert not site.query("SELECT 1 FROM device_auth_state WHERE serial_number = %s", name)
+
+
+def test_record_binds_and_refuses_nothing(site):
+    site.configure("record", APPROVAL="first-use")
+    name, key = serial(), ec_key()
+    assert site.send(name).status_code == 200
+    assert site.send(name, key=key, compress=True).status_code == 200
+    assert [k["status"] for k in site.keys(name)] == ["approved"]
+    device = site.device(name)
+    assert device["signs"] and not device["enforced"]
+
+    # A broken signature, a stale one, another key and no signature all get in.
+    assert site.send(name, key=key, headers={"X-Device-Nonce": "f" * 32}).status_code == 200
+    assert site.device(name)["lastProblem"] == "device_signature_invalid"
+    assert site.send(name, key=ec_key()).status_code == 200
+    assert site.send(name).status_code == 200
+    assert not site.device(name)["signs"]
+
+    report = site.client.get(f"{ADMIN_API}/report", headers=ADMIN).json()
+    assert report["mode"] == "record" and report["enforcing"] is False
+    assert "NOTHING IS ENFORCED" in report["statement"]
+    assert report["summary"]["enforced"] == 0
+    alerts = site.query(
+        "SELECT reason FROM ingest_failures WHERE serial_number = %s AND failure_type = %s",
+        name, "device_key")
+    assert [list(row) for row in alerts] == [["device_key_changed"]]
+
+
+def test_a_replay_is_not_counted_and_is_refused_without_the_passphrase(site):
+    site.configure("record", APPROVAL="first-use")
+    name, key = serial(), ec_key()
+    body = site.body(name)
+    headers = signed_headers(body, name, key)
+    assert site.send(name, body=body, headers=headers).status_code == 200
+    assert site.send(name, body=body, headers=headers, passphrase=False).status_code == 401
+    assert reason(site, name) == "device_signature_replayed"
+    assert site.send(name, body=body, headers=headers).status_code == 200
+    assert not site.device(name)["signs"]
+
+
+def test_enforcement_starts_after_the_configured_days_of_signing(site):
+    site.configure("enforce", APPROVAL="first-use")
+    name, key, other = serial(), ec_key(), serial()
+    assert site.send(name, key=key).status_code == 200
+    assert site.send(name).status_code == 200  # not yet enforced
+    assert site.send(name, key=key).status_code == 200
+    site.days_pass(name, 6)
+    assert site.send(name, key=key).status_code == 200
+    assert not site.device(name)["enforced"]
+    site.days_pass(name, 1)
+    assert site.send(name, key=key).status_code == 200
+    assert site.device(name)["enforced"]
+
+    assert site.send(name).status_code == 403
+    assert reason(site, name) == "device_signature_required"
+    assert site.send(name.lower()).status_code == 403
+    assert site.send(f"  {name} ").status_code == 403
+    assert site.send(name, key=ec_key()).status_code == 403
+    assert site.send(name, key=key).status_code == 200
+    assert site.send(other).status_code == 200  # a device that has not been updated
+
+
+def test_a_device_that_still_reports_unsigned_is_never_enforced(site):
+    site.configure("enforce", APPROVAL="first-use")
+    name, key = serial(), ec_key()
+    assert site.send(name, key=key).status_code == 200
+    site.days_pass(name, 30)
+    assert site.send(name).status_code == 200  # the count starts again
+    assert site.send(name, key=key).status_code == 200
+    assert not site.device(name)["enforced"]
+    assert site.send(name).status_code == 200
+
+
+def test_a_competing_claim_holds_enforcement_back(site):
+    """Someone signs for a serial first; the real device's claim is contested."""
+    site.configure("enforce", APPROVAL="first-use")
+    name, first, real = serial(), ec_key(), ec_key()
+    assert site.send(name, key=first).status_code == 200
+    assert site.send(name, key=real).status_code == 200  # waits, report kept
+    site.days_pass(name, 10)
+    assert site.send(name, key=first).status_code == 200
+    device = site.device(name)
+    assert device["contested"] and not device["enforced"]
+    assert site.send(name, key=real).status_code == 200
+
+    waiting = next(k for k in site.keys(name) if k["status"] == "pending")
+    assert site.admin("approve", fingerprint=waiting["fingerprint"]).status_code == 200
+    assert site.send(name, key=real).status_code == 200
+
+
+def test_a_wiped_device_comes_back_by_approval_or_release(site):
+    site.configure("enforce", APPROVAL="first-use", ENFORCE_AFTER_DAYS="0")
+    name, old, new = serial(), ec_key(), ec_key()
+    assert site.send(name, key=old).status_code == 200
+    assert site.send(name).status_code == 403
+
+    assert site.send(name, key=new).status_code == 403
+    assert reason(site, name) in ("device_key_pending", "device_key_changed")
+    assert site.device(name)["pendingKeys"] == 1
+    waiting = next(k for k in site.keys(name) if k["status"] == "pending")
+    assert site.admin("approve", fingerprint=waiting["fingerprint"]).status_code == 200
+    assert site.send(name, key=new).status_code == 200
+    assert site.send(name, key=old).status_code == 403
+
+    assert site.admin("release", serialNumber=name).status_code == 200
+    assert site.send(name).status_code == 200
+    assert site.send(name, key=ec_key()).status_code == 200
+    assert site.device(name)["enforced"]
+
+
+def test_revoking_takes_effect_at_once_and_stays(site):
+    site.configure("enforce", APPROVAL="first-use", ENFORCE_AFTER_DAYS="0")
+    name, key = serial(), ec_key()
+    assert site.send(name, key=key).status_code == 200
+    assert site.admin("revoke", serialNumber=name).status_code == 200
+    assert site.send(name, key=key).status_code == 403
+    assert site.send(name).status_code == 403
+    assert site.send(name, key=ec_key()).status_code == 403  # no first use again
+
+    assert site.admin("release", serialNumber=name).status_code == 200
+    assert site.send(name, key=key).status_code == 200  # accepted unsigned by passphrase
+    assert not site.device(name)["signs"]  # but the revoked key stays revoked
+
+
+def test_a_key_answers_for_one_serial_only(site):
+    site.configure("require", APPROVAL="first-use")
+    name, other, key = serial(), serial(), ec_key()
+    assert site.send(name, key=key).status_code == 200
+    assert site.send(other, key=key).status_code == 403
+    body = site.body(other)  # signed for one serial, reporting another
+    assert site.send(name, body=body, headers=signed_headers(body, name, key)).status_code == 403
+
+
+def test_require_refuses_unsigned_and_accepts_a_known_key_alone(site):
+    site.configure("require", APPROVAL="first-use")
+    name, key = serial(), ec_key()
+    assert site.send(name).status_code == 403
+    assert site.send(name, key=key, passphrase=False).status_code == 401
+    assert site.keys(name) == []  # a stranger leaves nothing behind
+    assert site.send(name, key=key).status_code == 200  # first claim, with passphrase
+    assert site.send(name, key=key, passphrase=False).status_code == 200
+    assert site.send(name, key=ec_key(), passphrase=False).status_code == 401
+
+
+def test_a_signature_gives_no_other_access(site):
+    site.configure("require", APPROVAL="first-use")
+    name, key = serial(), ec_key()
+    assert site.send(name, key=key).status_code == 200
+    headers = signed_headers(b"", name, key)
+    assert site.client.get("/api/v1/devices", headers=headers).status_code == 401
+    assert site.client.get(f"{ADMIN_API}/report", headers=PASSPHRASE).status_code == 403
+    assert site.client.post(f"{ADMIN_API}/release", json={"serialNumber": name},
+                            headers=PASSPHRASE).status_code == 403
+
+
+def test_manual_approval_holds_a_new_key(site):
+    site.configure("require", APPROVAL="manual")
+    name, key = serial(), ec_key()
+    assert site.send(name, key=key).status_code == 403
+    (waiting,) = site.keys(name)
+    assert waiting["status"] == "pending"
+    assert site.admin("approve", fingerprint=waiting["fingerprint"]).status_code == 200
+    assert site.send(name, key=key).status_code == 200
+
+
+def test_self_made_keys_can_be_turned_off(site):
+    site.configure("require")
+    name = serial()
+    assert site.send(name, key=ec_key()).status_code == 403
+    assert site.keys(name) == []
+
+
+def test_certificate_renewal_and_a_different_identity(site, ca):
+    site.configure("require")
+    name = serial()
+    identity = f"id-{name}"
+    first, renewed, stranger = ec_key(), rsa_key(), ec_key()
+    assert site.send(name, key=first,
+                     certificate=make_certificate(ca, first, identity)).status_code == 200
+    assert site.send(name, key=renewed,
+                     certificate=make_certificate(ca, renewed, identity)).status_code == 200
+    assert sorted(k["status"] for k in site.keys(name)) == ["approved", "replaced"]
+    assert site.send(name, key=stranger,
+                     certificate=make_certificate(ca, stranger, "id-other")).status_code == 403
+    # The same identity cannot be claimed for a second serial.
+    assert site.send(serial(), key=renewed,
+                     certificate=make_certificate(ca, renewed, identity)).status_code == 403
+    again = ec_key()
+    assert site.send(serial(), key=again,
+                     certificate=make_certificate(ca, again, identity)).status_code == 403
+
+
+def test_a_certificate_naming_the_serial_must_match_it(site, ca):
+    site.configure("require", TRUST_JSON=trust_json(ca, identity_is="serial"))
+    name, key = serial(), ec_key()
+    wrong = make_certificate(ca, key, serial())
+    assert site.send(name, key=key, certificate=wrong).status_code == 403
+    right = make_certificate(ca, key, name.lower())
+    assert site.send(name, key=key, certificate=right, passphrase=False).status_code == 200
+
+
+def test_the_second_key_takes_over_when_the_certificate_goes(site, ca):
+    site.configure("enforce", ENFORCE_AFTER_DAYS="0")  # self-made keys otherwise off
+    name, agent, own = serial(), rsa_key(), ec_key()
+    certificate = make_certificate(ca, agent, f"id-{name}")
+    assert site.send(name, key=agent, certificate=certificate, backup=own).status_code == 200
+    assert site.send(name, key=own).status_code == 200
+    assert site.device(name)["enforced"]
+
+
+def test_a_new_certificate_is_vouched_for_by_the_second_key(site, ca):
+    """A device enrolled again keeps the key it made for itself."""
+    site.configure("enforce", ENFORCE_AFTER_DAYS="0")
+    name, agent, own, replacement = serial(), ec_key(), ec_key(), ec_key()
+    assert site.send(name, key=agent, certificate=make_certificate(ca, agent, f"a-{name}"),
+                     backup=own).status_code == 200
+    new = make_certificate(ca, replacement, f"b-{name}")
+    assert site.send(name, key=replacement, certificate=new, backup=own).status_code == 200
+    assert [k["identity"] for k in site.keys(name)
+            if k["status"] == "approved" and k["kind"] == "certificate"] == [f"b-{name}"]
+
+
+def test_deleting_a_device_forgets_its_key(site):
+    site.configure("enforce", APPROVAL="first-use", ENFORCE_AFTER_DAYS="0")
+    name, key = serial(), ec_key()
+    assert site.send(name, key=key).status_code == 200
+    assert site.client.delete(f"/api/v1/device/{name}?confirm=true",
+                              headers=ADMIN).status_code == 200
+    assert site.keys(name) == []
+    assert site.send(name).status_code == 200
+
+
+def test_concurrent_first_claims_trust_one_key(site):
+    from concurrent.futures import ThreadPoolExecutor
+
+    site.configure("require", APPROVAL="first-use")
+    for _ in range(5):
+        name = serial()
+        with ThreadPoolExecutor(4) as pool:
+            codes = list(pool.map(lambda k: site.send(name, key=k).status_code,
+                                  [ec_key() for _ in range(4)]))
+        assert codes.count(200) == 1, codes
+        assert [k["status"] for k in site.keys(name)].count("approved") == 1
+
+
+def test_a_certificate_alone_cannot_leave_claims_on_other_serials(site, ca):
+    site.configure("require")
+    name, key, stranger = serial(), ec_key(), ec_key()
+    assert site.send(name, key=key,
+                     certificate=make_certificate(ca, key, f"id-{name}")).status_code == 200
+    other = make_certificate(ca, stranger, "id-unbound")
+    assert site.send(name, key=stranger, certificate=other,
+                     passphrase=False).status_code == 403
+    assert [k["status"] for k in site.keys(name)] == ["approved"]

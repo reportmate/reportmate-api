@@ -22,6 +22,8 @@ from dependencies import (
     load_sql, logger,
     verify_authentication,
 )
+import device_identity
+from routers.device_credentials import forget_serial
 
 router = APIRouter(tags=["admin"])
 
@@ -268,6 +270,9 @@ def delete_device(serial_number: str, confirm: bool = Query(False)):
 
         cursor.execute("DELETE FROM events WHERE device_id = %s", (device_id,))
         events_deleted = cursor.rowcount
+
+        # A deleted device that comes back starts over, with no key on record.
+        forget_serial(cursor, device_identity.normalize_serial(serial_number))
 
         cursor.execute("""
             DELETE FROM devices

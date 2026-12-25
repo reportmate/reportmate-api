@@ -38,6 +38,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 
+import device_identity
 from oidc_auth import user_token_presented, verify_oidc_bearer
 
 # Per-request correlation id, set by the request-id middleware and surfaced
@@ -949,6 +950,8 @@ async def verify_authentication(
     3.5 OIDC bearer: Authorization: Bearer <jwt> (federated SSO, IdP-agnostic,
        scope-limited via IdP roles) -- secretless; inert until configured.
     4. Passphrase: X-API-PASSPHRASE / X-Client-Passphrase (clients, functions) -- read and send, no admin.
+    5. Device signature: on the report POST only, when DEVICE_CREDENTIALS is on
+       (see device_identity) -- send only.
 
     The internal secret and managed identity receive ALL scopes; the passphrase
     receives PASSPHRASE_SCOPES; per-client
@@ -1123,6 +1126,43 @@ async def verify_authentication(
             "user_agent": user_agent,
             "client_ip": client_host,
             "scopes": list(PASSPHRASE_SCOPES),
+        }
+
+    # Method 5: a report signed with a device key, for reports only. The ingest
+    # handler then accepts it only for the serial number the key is bound to.
+    if (
+        auth is None
+        and device_identity.enabled()
+        and request.method == "POST"
+        and request.scope["path"].rstrip("/") == device_identity.SIGNED_PATH
+        and device_identity.present(request.headers)
+    ):
+        try:
+            proof = device_identity.verify(request.headers, await request.body())
+            conn = get_db_connection()
+            try:
+                if not device_identity.may_authenticate(conn.cursor(), proof):
+                    raise device_identity.CredentialRejected(
+                        "device_key_unknown",
+                        "This key is not trusted yet; a first report needs the passphrase too.",
+                        401,
+                    )
+            finally:
+                conn.close()
+        except device_identity.CredentialRejected as rejected:
+            await _record_auth_failure(
+                request,
+                reason=rejected.reason,
+                status_code=rejected.status_code,
+                detail=rejected.detail,
+                user_agent=user_agent,
+            )
+            raise HTTPException(status_code=rejected.status_code, detail=rejected.detail)
+        auth = {
+            "method": "device_signature",
+            "user_agent": user_agent,
+            "client_ip": client_host,
+            "scopes": ["ingest"],
         }
 
     if auth is None:

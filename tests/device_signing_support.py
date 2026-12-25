@@ -1,0 +1,130 @@
+"""Keys, certificates and signed headers for the signed-report tests."""
+
+import base64
+import datetime as dt
+import json
+import secrets
+import time
+import uuid
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+import device_identity
+
+TENANT = "11111111-2222-3333-4444-555555555555"
+TENANT_OID = "1.3.6.1.4.1.99999.1"
+
+
+def now():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def rsa_key(bits=2048):
+    return rsa.generate_private_key(public_exponent=65537, key_size=bits)
+
+
+def ec_key(curve=None):
+    return ec.generate_private_key(curve or ec.SECP256R1())
+
+
+def _name(common_name):
+    return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
+
+
+def make_ca(name="Test Device CA"):
+    key = rsa_key()
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(_name(name))
+        .issuer_name(_name(name))
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now() - dt.timedelta(days=1))
+        .not_valid_after(now() + dt.timedelta(days=900))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    return key, certificate
+
+
+def make_certificate(
+    ca, key, common_name, *, days=365, start=-1, client_auth=True, is_ca=False, tenant=TENANT
+):
+    ca_key, ca_certificate = ca
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(_name(common_name))
+        .issuer_name(ca_certificate.subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now() + dt.timedelta(days=start))
+        .not_valid_after(now() + dt.timedelta(days=start + days))
+        .add_extension(x509.BasicConstraints(ca=is_ca, path_length=None), critical=True)
+    )
+    usage = ExtendedKeyUsageOID.CLIENT_AUTH if client_auth else ExtendedKeyUsageOID.SERVER_AUTH
+    builder = builder.add_extension(x509.ExtendedKeyUsage([usage]), critical=False)
+    if tenant:
+        # A GUID stored as 16 raw bytes, the way some issuers write one.
+        builder = builder.add_extension(
+            x509.UnrecognizedExtension(x509.ObjectIdentifier(TENANT_OID), uuid.UUID(tenant).bytes_le),
+            critical=False,
+        )
+    return builder.sign(ca_key, hashes.SHA256())
+
+
+def pem(certificate):
+    return certificate.public_bytes(serialization.Encoding.PEM).decode("ascii")
+
+
+def trust_json(ca, **fields):
+    entry = {"name": "test-ca", "ca_certificates": [pem(ca[1])], "identity_is": "device-id"}
+    entry.update(fields)
+    return json.dumps([entry])
+
+
+def public_der(key):
+    return key.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+
+
+def sign(key, text):
+    if isinstance(key, rsa.RSAPrivateKey):
+        return key.sign(text, padding.PKCS1v15(), hashes.SHA256())
+    return key.sign(text, ec.ECDSA(hashes.SHA256()))
+
+
+def b64(data):
+    return base64.b64encode(data).decode("ascii")
+
+
+def signed_headers(
+    body, serial, key, certificate=None, backup=None, backup_certificate=None,
+    timestamp=None, nonce=None, server="reports.example.org",
+):
+    timestamp = str(int(time.time() if timestamp is None else timestamp))
+    nonce = nonce or secrets.token_hex(16)
+    text = device_identity.signed_text(body, serial, timestamp, nonce, server)
+    headers = {
+        "X-Device-Serial": serial,
+        "X-Device-Timestamp": timestamp,
+        "X-Device-Nonce": nonce,
+        "X-Device-Server": server,
+        "X-Device-Signature": b64(sign(key, text)),
+    }
+    if certificate is None:
+        headers["X-Device-Key"] = b64(public_der(key))
+    else:
+        headers["X-Device-Certificate"] = b64(certificate.public_bytes(serialization.Encoding.DER))
+    if backup is not None:
+        headers["X-Device-Backup-Signature"] = b64(sign(backup, text))
+        if backup_certificate is None:
+            headers["X-Device-Backup-Key"] = b64(public_der(backup))
+        else:
+            headers["X-Device-Backup-Certificate"] = b64(
+                backup_certificate.public_bytes(serialization.Encoding.DER)
+            )
+    return headers
