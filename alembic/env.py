@@ -41,8 +41,9 @@ def _connect_args() -> dict:
     against the system trust store, or against ``DB_SSL_ROOT_CERT`` when that
     names a CA bundle (a managed database whose authority is not in the system
     store, for example). ``DB_SSL_VERIFY=false`` keeps the connection encrypted
-    without checking the certificate, which is what the API's own connections
-    do; use it only until the CA bundle is in place.
+    without checking the certificate; use it only until the CA bundle is in
+    place. The API's own connections read the same settings
+    (dependencies.py).
     """
     if os.getenv("DB_SSL", "true").lower() in _OFF:
         return {}
