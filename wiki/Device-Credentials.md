@@ -64,6 +64,7 @@ A certificate must be in date, be marked for client authentication, and not be a
 - A device that signs with a certificate and its own key at once has both trusted, so it can fall back from one to the other. If only one of them is already trusted, it vouches for the other. A second key only counts beside a certificate.
 - Any other key for a serial number that already has or had one waits for an admin, and is listed under ingest failures as `device_key_changed`.
 - A key answers for one serial number only.
+- A key trusted through a certificate is accepted only with that certificate.
 
 **The limit of first use.** Until a device has signed, someone who holds the passphrase can sign for its serial number first. What stops that becoming enforcement: the real device's unsigned reports keep the count of days at zero, and once it starts signing, its competing claim holds enforcement back until an admin approves one of them (`contested` in the report). Under `require` the first key wins and the real device waits for approval. The same holder can delay enforcement of a device by sending unsigned or competing reports; both show in the report.
 

@@ -634,15 +634,16 @@ class _Row(NamedTuple):
     serial_number: str
     status: str
     revoked: bool
+    kind: str
 
 
 def _row(cursor, fingerprint: str) -> Optional[_Row]:
     cursor.execute(
-        "SELECT serial_number, status, revoked_at FROM device_credentials WHERE fingerprint = %s",
+        "SELECT serial_number, status, revoked_at, kind FROM device_credentials WHERE fingerprint = %s",
         (fingerprint,),
     )
     row = cursor.fetchone()
-    return _Row(row[0], row[1], row[2] is not None) if row else None
+    return _Row(row[0], row[1], row[2] is not None, row[3]) if row else None
 
 
 def _exists(cursor, query: str, parameters: tuple) -> bool:
@@ -712,7 +713,7 @@ def _endorse(cursor, backup: Optional[Key], serial: str) -> None:
         return
     row = _row(cursor, backup.fingerprint)
     if row is not None:
-        if row.revoked or row.serial_number != serial:
+        if row.revoked or row.serial_number != serial or row.kind == "certificate":
             return
         if row.status == "approved":
             _touch(cursor, backup)
@@ -741,6 +742,11 @@ def _bind(cursor, proof: Proof, serial: str, has_credential: bool, alerts: List[
         raise CredentialRejected(
             "device_key_serial_mismatch", "This key belongs to another serial number."
         )
+    if row is not None and row.kind == "certificate" and key.kind != "certificate":
+        # Sent bare, it would skip the certificate's dates, issuer and revocation.
+        raise CredentialRejected(
+            "device_certificate_required", "This key is trusted only with its certificate."
+        )
     if _names_another_serial(key, serial):
         raise CredentialRejected(
             "device_key_serial_mismatch",
@@ -762,6 +768,7 @@ def _bind(cursor, proof: Proof, serial: str, has_credential: bool, alerts: List[
         if (
             second is not None
             and not second.revoked
+            and second.kind == "key"
             and second.status == "approved"
             and second.serial_number == serial
         ):
@@ -838,7 +845,9 @@ def may_authenticate(cursor, proof: Proof) -> bool:
     if proof.primary.kind == "certificate":
         return True
     row = _row(cursor, proof.primary.fingerprint)
-    return row is not None and row.status == "approved" and not row.revoked
+    return (
+        row is not None and row.kind == "key" and row.status == "approved" and not row.revoked
+    )
 
 
 def contested_clause(state: str) -> str:

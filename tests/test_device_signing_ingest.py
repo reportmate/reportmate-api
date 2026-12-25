@@ -489,7 +489,8 @@ def test_a_captured_report_cannot_move_the_second_key_to_another_first_key(site,
     forged["X-Device-Backup-Signature"] = captured["X-Device-Backup-Signature"]
     for passphrase in (False, True):
         response = site.send(name, body=body, headers=forged, passphrase=passphrase)
-        assert response.status_code == 403
+        # The second time round the nonce is already spent.
+        assert response.status_code in (401, 403)
     assert _fingerprint(thief) not in {
         k["fingerprint"] for k in site.keys(name) if k["status"] == "approved"}
     assert len([k for k in site.keys(name) if k["status"] == "approved"]) == 2
@@ -501,3 +502,18 @@ def test_a_bare_key_cannot_add_or_give_way_to_a_second_key(site):
     assert site.send(name, key=key, backup=other).status_code == 200
     assert [k["fingerprint"] for k in site.keys(name)] == [_fingerprint(key)]
     assert site.send(name, key=other, backup=key).status_code == 403
+
+
+def test_a_certificate_key_is_not_accepted_without_its_certificate(site, ca):
+    """Otherwise an expired or revoked certificate's key would still report."""
+    site.configure("require", APPROVAL="first-use")
+    name, agent, own = serial(), ec_key(), ec_key()
+    certificate = make_certificate(ca, agent, f"id-{name}")
+    assert site.send(name, key=agent, certificate=certificate).status_code == 200
+    assert site.send(name, key=agent).status_code == 403
+    assert site.send(name, key=agent, passphrase=False).status_code == 401
+    # Nor can it vouch for another key from the second place.
+    assert site.send(name, key=own, backup=agent).status_code == 403
+    site.configure("require", APPROVAL="first-use", TRUST_JSON="")
+    assert site.send(name, key=agent, certificate=certificate).status_code == 403
+    assert site.send(name, key=agent).status_code == 403
