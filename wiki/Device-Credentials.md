@@ -1,6 +1,6 @@
 # Device credentials
 
-A certificate per device, checked by a reverse proxy, so a report for a serial number is accepted only from that device. Off by default.
+A certificate per device, checked by a reverse proxy, so a report that carries a certificate is accepted only for that device's serial number. Off by default.
 
 ## How it works
 
