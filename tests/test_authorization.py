@@ -5,6 +5,7 @@ deployment uses. Tokens are signed with a throwaway key and the database is a
 stand-in, so an allowed request may answer anything except 401 or 403.
 """
 
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
@@ -44,6 +45,7 @@ ADMIN_READS = [
     ("GET", "/api/v1/admin/api-keys"),
     ("GET", "/api/v1/admin/orphans"),
     ("GET", "/api/v1/settings/inventory/discover"),
+    ("GET", "/api/v1/debug/database"),
 ]
 
 
@@ -220,6 +222,29 @@ def test_every_write_route_needs_admin():
                     continue
                 scope = dependencies._required_scope(method, "/api/v1" + route.path)
                 assert scope == "admin", f"{method} {route.path} needs only {scope}"
+
+
+def test_the_passphrase_and_platform_header_cannot_reach_diagnostics(
+    client, monkeypatch
+):
+    monkeypatch.setattr(dependencies, "TRUST_EASYAUTH_PRINCIPAL_HEADER", True)
+    route = ("GET", "/api/v1/debug/database")
+    assert status(client, route, {"X-Client-Passphrase": "test-passphrase"}) == 403
+    assert status(client, route, {"X-MS-CLIENT-PRINCIPAL-ID": "someone"}) == 403
+
+
+def test_every_route_tagged_admin_refuses_a_read_key(client, api_key):
+    """The admin tag must not promise more than the route checks."""
+    routes = [
+        (method.upper(), re.sub(r"{[^}]+}", "x", path))
+        for path, operations in main.app.openapi()["paths"].items()
+        for method, operation in operations.items()
+        if "admin" in operation.get("tags", [])
+    ]
+    assert routes
+    headers = api_key("read")
+    let_in = [r for r in routes if status(client, r, headers) != 403]
+    assert let_in == []
 
 
 def audit_rows(database):
