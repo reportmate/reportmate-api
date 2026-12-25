@@ -21,6 +21,7 @@ import random
 import re
 import secrets
 import socket
+import ssl
 import threading
 import time as _time
 from collections import OrderedDict
@@ -1171,6 +1172,26 @@ async def verify_authentication(
 # ---------------------------------------------------------------------------
 
 
+def _database_ssl_context():
+    """The ``ssl_context`` pg8000 gets for the API's own connections.
+
+    ``DB_SSL=false`` turns TLS off, for a local database without it. Otherwise
+    the connection is encrypted and, by default, the server certificate is not
+    checked. ``DB_SSL_ROOT_CERT`` naming a CA bundle checks it against that
+    bundle, and ``DB_SSL_VERIFY=true`` checks it against the system trust store.
+    ``DB_SSL_VERIFY=false`` never checks. The migration connection
+    (alembic/env.py) reads the same settings but checks by default.
+    """
+    off = ("false", "0", "no", "disable")
+    if os.getenv("DB_SSL", "true").lower() in off:
+        return None
+    verify = os.getenv("DB_SSL_VERIFY", "").lower()
+    cafile = os.getenv("DB_SSL_ROOT_CERT") or None
+    if verify in off or not (cafile or verify in ("true", "1", "yes")):
+        return True
+    return ssl.create_default_context(cafile=cafile)
+
+
 def _parse_database_url(url: str) -> dict:
     """Parse a postgres[ql] URL into pg8000 connect kwargs.
 
@@ -1204,17 +1225,13 @@ def _parse_database_url(url: str) -> dict:
         host = host_and_port
         port = 5432
 
-    # SSL is required by Azure Postgres (default). Self-hosted/local Postgres
-    # often has no TLS, so allow opting out via DB_SSL=false.
-    db_ssl = os.getenv("DB_SSL", "true").lower() not in ("false", "0", "no", "disable")
-
     return {
         "host": host,
         "port": port,
         "database": database,
         "user": username,
         "password": password,
-        "ssl_context": True if db_ssl else None,
+        "ssl_context": _database_ssl_context(),
         # Socket read timeout. Must exceed the server-side statement_timeout
         # (120s, set per pooled connection below): the server is the arbiter
         # of how long a query may run; if the socket gives up first the

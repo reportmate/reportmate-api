@@ -152,13 +152,20 @@ Ingest sends a PostgreSQL `NOTIFY` in its own transaction, and each API process 
 | `EVENT_STREAM_MAX_SECONDS` | 600 | A stream ends and the client reconnects |
 | `EVENT_STREAM_MIN_INTERVAL_SECONDS` | 10 | Least time between two `change` messages |
 
-## Database TLS for migrations
+## Database TLS
 
-The API applies its schema migrations when it starts. That connection checks the database server's certificate against the system trust store. Three settings change it:
+Connections to the database use TLS. The API reads three settings for both its own connections and the schema migrations it applies when it starts:
 
-- `DB_SSL=false` turns TLS off, for a local database without it.
-- `DB_SSL_ROOT_CERT=/path/to/ca.pem` checks the certificate against that CA bundle. Use it for a managed database whose certificate authority is not in the system store.
-- `DB_SSL_VERIFY=false` keeps the connection encrypted without checking the certificate. Use it only until the CA bundle is in place.
+| Variable | Effect |
+| --- | --- |
+| `DB_SSL_ROOT_CERT=/path/to/ca.pem` | Checks the server certificate and host name against that CA bundle |
+| `DB_SSL_VERIFY=true` | Checks them against the system trust store |
+| `DB_SSL_VERIFY=false` | Keeps the connection encrypted without checking the certificate |
+| `DB_SSL=false` | Turns TLS off, for a local database without it |
+
+With none of them set, the migration connection checks the certificate and the API's own connections do not.
+
+Recommended: set `DB_SSL_ROOT_CERT` to the CA bundle of your database, so both connections check it. A managed database often uses a certificate authority that is not in the system store; download the bundle your provider publishes and mount it into the container. If its authority is already in the system store, set `DB_SSL_VERIFY=true` instead. The host in `DATABASE_URL` must be a name the certificate covers.
 
 When the migration connection fails, the API still starts, `/api/v1/health` reports `degraded` with `migrations: failed`, and the log has a `[STARTUP] Migrations failed` line with the reason.
 
