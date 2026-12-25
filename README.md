@@ -72,7 +72,7 @@ Only asymmetric signatures (`RS*`/`ES*`) are accepted; `none` and `HS*` are refu
 
 ### Admin rights and who made a change
 
-Every write except device reporting needs the `admin` scope, checked by the API itself. A request that carries a verifiable bearer token is judged on that token alone, even if the internal secret is sent with it. Each admin write, refused ones included, adds a row to the `admin_audit` table naming the person or key; with the internal secret, the name is whatever the dashboard sends in `X-Updated-By`.
+Every write except device reporting needs the `admin` scope, checked by the API itself. A request that carries a verifiable bearer token is judged on that token, even if the internal secret or a platform principal header is sent with it. Each admin write, refused ones included, adds a row to the `admin_audit` table naming the person or key; with the internal secret, the name is whatever the dashboard sends in `X-Updated-By`.
 
 ### Retiring the internal secret
 
