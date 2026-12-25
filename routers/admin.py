@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
+from authz import require_admin_principal
 from certificate_class import stamp_certificates as _stamp_certificates
 from install_status import (
     stamp_items as _stamp_install_items,
@@ -1592,7 +1593,7 @@ def delete_orphaned_module_rows(
         raise HTTPException(status_code=500, detail=f"Failed to delete orphaned module rows: {e}")
 
 
-@router.get("/debug/database", dependencies=[Depends(verify_authentication)], tags=["admin"])
+@router.get("/debug/database", dependencies=[Depends(require_admin_principal)], tags=["admin"])
 def debug_database():
     """
     Database diagnostic endpoint - analyze storage usage and data cleanup opportunities.
