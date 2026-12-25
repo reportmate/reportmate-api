@@ -4,15 +4,15 @@ Extends the two tables 0013 created, which nothing has written to, and adds the
 table of nonces that stops a signed report being accepted twice. All stay empty
 unless DEVICE_CREDENTIALS is turned on.
 
-Revision ID: 0014
-Revises: 0013
+Revision ID: 0015
+Revises: 0014
 Create Date: 2026-12-24
 """
 
 from alembic import op
 
-revision = "0014"
-down_revision = "0013"
+revision = "0015"
+down_revision = "0014"
 branch_labels = None
 depends_on = None
 

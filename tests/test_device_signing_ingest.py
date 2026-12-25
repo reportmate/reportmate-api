@@ -55,25 +55,6 @@ def database():
         from migrations import run_migrations
 
         run_migrations()
-        conn = _connect(name)
-        cursor = conn.cursor()
-        cursor.execute(
-            "CREATE TABLE devices (id TEXT PRIMARY KEY, device_id TEXT, serial_number TEXT UNIQUE, "
-            "name TEXT, status TEXT, last_seen TIMESTAMPTZ, created_at TIMESTAMPTZ, "
-            "updated_at TIMESTAMPTZ, client_version TEXT, platform TEXT, "
-            "archived BOOLEAN DEFAULT FALSE, archived_at TIMESTAMPTZ)"
-        )
-        cursor.execute(
-            "CREATE TABLE events (id SERIAL PRIMARY KEY, device_id TEXT, event_type TEXT, "
-            "module_id TEXT, message TEXT, details JSONB, timestamp TIMESTAMPTZ, "
-            "created_at TIMESTAMPTZ)"
-        )
-        from routers.admin import _MODULE_TABLES
-
-        for table in _MODULE_TABLES:
-            cursor.execute(f"CREATE TABLE IF NOT EXISTS {table} (device_id TEXT UNIQUE, data JSONB)")
-        conn.commit()
-        conn.close()
         yield name
     finally:
         patch.undo()
