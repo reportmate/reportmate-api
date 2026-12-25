@@ -17,7 +17,9 @@ It is off by default. It needs no extra server, proxy or cloud service, and noth
 
 `record` adds no protection, because an attacker leaves the signature off. `enforce` protects each device from the day it becomes enforced.
 
-The count of days starts again whenever an unsigned or badly signed report is accepted for that serial number, so a device that still sends unsigned reports never becomes enforced. With a very small number of days that protection is thin: at `0`, whoever signs first for a device that has not been updated locks it out. Keep it at several days.
+While a serial number has no key that more than the passphrase vouches for, the count of days starts again whenever an unsigned or badly signed report is accepted for it. Once it has one (a certificate, a key an admin approved, or a key vouched for by another), such a report is only noted as its last problem (`unsigned_report` or the reason) and the count goes on, so the holder of the passphrase cannot keep the device from being enforced. A self-made key trusted on first use does not count, so under `first-use` a device that still sends unsigned reports never becomes enforced. With a very small number of days that protection is thin: at `0`, whoever signs first for a device that has not been updated locks it out. Keep it at several days.
+
+In `off` and `record`, signing never costs a report: if checking a signature fails (the database upgrade did not run, a query fails), the report is stored exactly as without signing, the failure is logged at most every five minutes, and `/api/v1/health` shows whether the upgrade ran. A request with nothing but a signature is still refused. Under `enforce` and `require` such a failure is an error and the client sends the report again. The serial number and the `Idempotency-Key` are handled as without signing in `off` and `record`; `enforce` and `require` store a report under the existing spelling of its serial number and keep each serial number's idempotency keys apart.
 
 Before `enforce` or `require`, look for anything else that posts reports for your devices without signing (scripts, manual client runs by a user who cannot read the key). Once a serial number is enforced those are refused.
 
@@ -34,7 +36,7 @@ Before `enforce` or `require`, look for anything else that posts reports for you
 
 On the client there is one setting, `DeviceIdentity`: `off` (default), `key`, or the common name of a certificate issuer. With an issuer name, the client uses that certificate and also sends its own key; if the certificate is missing or unusable it signs with its own key.
 
-A setting that would not do what it says stops the API at startup.
+A setting that would not do what it says (a bad value, trust list or certificate) stops the API at startup under `enforce` and `require`. Under `record`, or with an unknown stage, the error is logged and signing is turned off; check `GET /api/v1/admin/device-credentials/status`. Under `off` none of these settings is read.
 
 ## The trust list
 
@@ -59,20 +61,20 @@ One entry per issuer. Nothing is built in.
   - A CA listed only so that it can be retired needs a list too.
   - Give complete lists. A delta or partitioned list is refused.
 
-A certificate must be in date, be marked for client authentication, and not be a CA. Keys may be RSA of 2048 to 4096 bits or ECDSA P-256.
+A certificate must be in date, be signed with SHA-256 or stronger, be marked for client authentication, and not be a CA. Keys may be RSA of 2048 to 4096 bits or ECDSA P-256.
 
 ## Which key belongs to which serial number
 
 - The first key accepted for a serial number is trusted, when the report also carries the passphrase (or a certificate names the serial number itself). A self-made key also needs `DEVICE_KEY_APPROVAL=first-use`.
 - A renewed certificate from the same issuer with the same identity replaces the old one without asking.
 - A device that signs with a certificate and its own key at once has both trusted, so it can fall back from one to the other. If only one of them is already trusted, it vouches for the other. A second key only counts beside a certificate.
-- Any other key for a serial number that already has or had one waits for an admin, and is listed under ingest failures as `device_key_changed`.
+- Any other key for a serial number that already has or had one waits for an admin, and is listed under ingest failures as `device_key_changed`. Up to five self-made keys and five certificate keys wait per serial number: the first claim stays, and of the rest the ones heard from least recently are dropped, so a device that keeps reporting is listed again.
 - A key answers for one serial number only.
 - A key that comes back in a certificate naming another identity is refused (`device_identity_changed`); release the serial number to enroll it again. Renaming a trust entry or changing its `identity` field does this to every certificate enrolled under it.
 - A certificate that has been replaced by a renewal does not take its place back.
 - A key is accepted only in the form it was enrolled in: one trusted through a certificate needs that certificate, and a self-made key is not accepted inside a certificate later.
 
-**The limit of first use.** Until a device has signed, someone who holds the passphrase can sign for its serial number first. What stops that becoming enforcement: the real device's unsigned reports keep the count of days at zero, and once it starts signing, its competing claim holds enforcement back until an admin approves one of them (`contested` in the report). Under `require` the first key wins and the real device waits for approval. The same holder can delay enforcement of a device by sending unsigned or competing reports; both show in the report.
+**The limit of first use.** Until a device has signed, someone who holds the passphrase can sign for its serial number first. What stops that becoming enforcement with a self-made key trusted on first use: the real device's unsigned reports keep the count of days at zero, and once it starts signing, its competing claim holds enforcement back until an admin approves one of them (`contested` in the report). Under `require` the first key wins and the real device waits for approval. The same holder can delay enforcement of a device by sending unsigned or competing reports; both show in the report.
 
 ## A device that lost its key
 
@@ -81,7 +83,7 @@ A wiped or re-imaged device signs with a new key. No database editing is needed:
 - it comes back by itself when its certificate names the same identity from the same issuer, or when it kept its own key and that vouches for the new certificate;
 - otherwise approve the waiting key (`approve`), or release the serial number (`release`), after which it starts over as a device never seen.
 
-Deleting a device also forgets its keys.
+Deleting a device also forgets its keys, unless signing is off at the time.
 
 ## Admin calls
 
@@ -89,9 +91,10 @@ All under `/api/v1/admin/device-credentials`, needing an admin sign-in or admin 
 
 | Call | Does |
 |---|---|
+| `GET /status` | The stage configured and in effect, why signing was turned off if it was, and whether the database upgrade ran. Reads no table. |
 | `GET /report` | The stage, whether anything is enforced, and for each device: whether it signs, whether it must, since when, waiting keys and the last problem. |
 | `GET` (no suffix) | Every key, with its serial number, issuer and status. |
-| `POST /approve` `{"fingerprint"}` | Trust a key for the serial number it claimed, in place of the others. |
+| `POST /approve` `{"fingerprint"}` | Trust a key for the serial number it claimed, in place of the others. A revoked key is refused unless `"overrideRevocation": true` is sent, which lifts the revocation and is logged. |
 | `POST /revoke` `{"fingerprint"}` or `{"serialNumber"}`, optional `reason` | Stop trusting that key, and every key it endorsed, and every key those endorsed. The answer lists them (`alsoRevoked`) and what the serial number still trusts (`stillApproved`). Takes effect on the next report. An enforced serial number stays enforced. |
 | `POST /release` `{"serialNumber"}` | Forget the serial number's keys and history. Revoked keys stay revoked. |
 
@@ -132,6 +135,14 @@ These are not interfaces Microsoft supports for other software:
 - **The Mac agent certificate is borrowed.** Microsoft does not document other software using its key. An agent update can change or remove it. The client then signs with its own key, which the server already trusts if the client had sent it beside the certificate at least once. On a Mac, any local user may be able to use the agent's key, and so report as that Mac.
 - The Mac MDM enrollment certificate itself cannot be used: macOS lets only Apple's programs use its key.
 - The extension numbers and these CAs can change without notice. Intune certificates carry no revocation address.
+
+## Limits
+
+- With `DEVICE_SERVER_NAMES` unset, a signed report can be passed on to another server.
+- A trust entry without a tenant requirement in `require` accepts any tenant of a CA that several organisations share.
+- Only reports (`POST /api/v1/events`) are signed. Other writes the passphrase allows, such as inventory state and archiving a device, are not.
+- Under `record` and `enforce`, a serial number that has not yet signed can be claimed by whoever signs for it first; see the limit of first use above.
+- Someone with the passphrase can fill a serial number's list of waiting keys with junk, and a waiting claim holds enforcement back.
 
 ## The protocol
 

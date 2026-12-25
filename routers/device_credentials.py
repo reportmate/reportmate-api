@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 import device_identity
+import migrations
 from authz import actor_for, require_admin_principal
 from dependencies import get_db_connection, logger
 
@@ -23,6 +24,8 @@ _STATEMENTS = {
 
 class ApproveRequest(BaseModel):
     fingerprint: str
+    #: Needed to approve a key that was revoked, which lifts the revocation.
+    overrideRevocation: bool = False
 
 
 class RevokeRequest(BaseModel):
@@ -45,6 +48,18 @@ def _fingerprint(value: Optional[str]) -> str:
     return (value or "").replace(":", "").strip().lower()
 
 
+@router.get("/admin/device-credentials/status", dependencies=[Depends(require_admin_principal)])
+def signing_status():
+    """The stage in effect and whether the database upgrade ran. Reads no table,
+    so it answers when the upgrade failed."""
+    return {
+        "configured": device_identity.MODE,
+        "stage": device_identity.stage(),
+        "configError": device_identity.config_error(),
+        "migrations": migrations.state,
+    }
+
+
 @router.get("/admin/device-credentials/report", dependencies=[Depends(require_admin_principal)])
 def credential_report():
     """Which devices sign their reports, and which of them must.
@@ -64,14 +79,14 @@ def credential_report():
                    a.last_signed_at >= a.signing_since + make_interval(days => %s),
                    {device_identity.contested_clause('a')},
                    (SELECT COUNT(*) FROM device_credentials c
-                     WHERE c.serial_number = UPPER(TRIM(d.serial_number))
+                     WHERE c.serial_number = {device_identity.serial_sql('d.serial_number')}
                        AND c.status = 'approved' AND c.revoked_at IS NULL),
                    (SELECT COUNT(*) FROM device_credentials c
-                     WHERE c.serial_number = UPPER(TRIM(d.serial_number))
+                     WHERE c.serial_number = {device_identity.serial_sql('d.serial_number')}
                        AND c.status = 'pending' AND c.revoked_at IS NULL)
             FROM devices d
             LEFT JOIN device_auth_state a
-                   ON a.serial_number = UPPER(TRIM(d.serial_number))
+                   ON a.serial_number = {device_identity.serial_sql('d.serial_number')}
             WHERE d.archived IS NOT TRUE
             ORDER BY d.serial_number
             """,
@@ -81,7 +96,7 @@ def credential_report():
     finally:
         conn.close()
 
-    mode = device_identity.MODE
+    mode = device_identity.stage()
     devices = []
     for (serial, method, seen, since, signed_at, problem, problem_at,
          sustained, contested, approved, pending) in rows:
@@ -169,12 +184,21 @@ def approve_credential(body: ApproveRequest, auth: dict = Depends(require_admin_
     try:
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT serial_number FROM device_credentials WHERE fingerprint = %s", (fingerprint,)
+            "SELECT serial_number, revoked_at, kind, issuer, identity "
+            "FROM device_credentials WHERE fingerprint = %s",
+            (fingerprint,),
         )
         row = cursor.fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="No key with that fingerprint")
-        serial = row[0]
+        serial, revoked_at, kind, issuer, identity = row
+        if revoked_at is not None and not body.overrideRevocation:
+            raise HTTPException(
+                status_code=409,
+                detail="That key was revoked; send overrideRevocation to trust it again",
+            )
+        if kind == "certificate":
+            device_identity.lock_identity(cursor, issuer, identity)
         cursor.execute(
             "SELECT 1 FROM device_credentials k JOIN device_credentials o "
             "ON o.issuer = k.issuer AND o.identity = k.identity "
@@ -208,6 +232,11 @@ def approve_credential(body: ApproveRequest, auth: dict = Depends(require_admin_
         conn.commit()
     finally:
         conn.close()
+    if revoked_at is not None:
+        logger.warning(
+            "[DEVICE-KEY] Revocation of key %s lifted by %s",
+            fingerprint[:16], actor_for(auth) or auth.get("method"),
+        )
     logger.warning("[DEVICE-KEY] Key %s approved for %s", fingerprint[:16], serial)
     return {"approved": fingerprint, "serialNumber": serial}
 

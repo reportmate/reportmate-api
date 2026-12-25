@@ -80,7 +80,8 @@ def with_negative_serial(ca):
 
 
 def make_certificate(
-    ca, key, common_name, *, days=365, start=-1, client_auth=True, is_ca=False, tenant=TENANT
+    ca, key, common_name, *, days=365, start=-1, client_auth=True, is_ca=False, tenant=TENANT,
+    algorithm=None,
 ):
     ca_key, ca_certificate = ca
     builder = (
@@ -101,7 +102,7 @@ def make_certificate(
             x509.UnrecognizedExtension(x509.ObjectIdentifier(TENANT_OID), uuid.UUID(tenant).bytes_le),
             critical=False,
         )
-    return builder.sign(ca_key, hashes.SHA256())
+    return builder.sign(ca_key, algorithm or hashes.SHA256())
 
 
 def pem(certificate):

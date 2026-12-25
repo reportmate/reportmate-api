@@ -1158,12 +1158,19 @@ async def verify_authentication(
                 user_agent=user_agent,
             )
             raise HTTPException(status_code=rejected.status_code, detail=rejected.detail)
-        auth = {
-            "method": "device_signature",
-            "user_agent": user_agent,
-            "client_ip": client_host,
-            "scopes": ["ingest"],
-        }
+        except Exception as error:
+            if device_identity.may_refuse():
+                raise
+            # A signature alone is no credential until it can be checked, so
+            # this is answered as a request without one.
+            device_identity.log_failure(error)
+        else:
+            auth = {
+                "method": "device_signature",
+                "user_agent": user_agent,
+                "client_ip": client_host,
+                "scopes": ["ingest"],
+            }
 
     if auth is None:
         if x_internal_secret and not ALLOW_INTERNAL_SECRET:

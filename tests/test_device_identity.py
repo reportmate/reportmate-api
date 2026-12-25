@@ -33,7 +33,7 @@ def key():
 @pytest.fixture
 def configure(monkeypatch):
     def apply(**settings):
-        values = {"MODE": "record", "APPROVAL": "off", "ENFORCE_AFTER_DAYS": "7",
+        values = {"MODE": "enforce", "APPROVAL": "off", "ENFORCE_AFTER_DAYS": "7",
                   "CLOCK_SKEW_SECONDS": "900", "TRUST_FILE": "", "TRUST_JSON": "",
                   "SERVER_NAMES": ""}
         values.update(settings)
@@ -296,7 +296,6 @@ def test_a_bad_second_key_does_not_cost_the_report_its_first(configure, key):
 
 
 @pytest.mark.parametrize("settings, message", [
-    ({"MODE": "accept"}, "not supported"),
     ({"APPROVAL": "yes"}, "not supported"),
     ({"ENFORCE_AFTER_DAYS": "-1"}, "DEVICE_ENFORCE_AFTER_DAYS"),
     ({"CLOCK_SKEW_SECONDS": "86400"}, "DEVICE_CLOCK_SKEW_SECONDS"),
@@ -310,9 +309,41 @@ def test_settings_that_would_not_do_what_they_say_are_refused(configure, setting
         configure(**settings)
 
 
-def test_off_is_the_default_and_loads_nothing(configure):
-    configure(MODE="off", TRUST_JSON="not even json")
-    assert not device_identity.enabled()
+@pytest.mark.parametrize("settings", [
+    {"APPROVAL": "yes"},
+    {"ENFORCE_AFTER_DAYS": "-1"},
+    {"CLOCK_SKEW_SECONDS": "soon"},
+    {"TRUST_JSON": "{"},
+    {"TRUST_JSON": "[1]"},
+    {"TRUST_JSON": '[{"name": "x", "ca_certificates": [1]}]'},
+    {"TRUST_JSON": '[{"name": "x", "ca_certificates": ["-----BEGIN CERTIFICATE-----"]}]'},
+    {"TRUST_FILE": "/nowhere/trust.json"},
+])
+def test_a_bad_setting_stops_only_the_stages_that_can_refuse(configure, settings, caplog):
+    for mode in ("enforce", "require"):
+        with pytest.raises(Exception):
+            configure(MODE=mode, **settings)
+    configure(MODE="record", **settings)
+    assert not device_identity.enabled() and device_identity.stage() == "off"
+    assert device_identity.config_error()
+    assert "Signed reports are turned off" in caplog.text
+    caplog.clear()
+    configure(MODE="off", **settings)
+    assert not device_identity.enabled() and device_identity.config_error() is None
+    assert caplog.text == ""
+
+
+def test_an_unknown_stage_starts_with_signing_off(configure):
+    configure(MODE="accept")
+    assert device_identity.stage() == "off"
+    assert "not supported" in device_identity.config_error()
+
+
+def test_a_certificate_signed_with_a_weak_hash_is_refused(configure, key, ca):
+    configure(TRUST_JSON=trust_json(ca))
+    weak = make_certificate(ca, key, "id-weak", algorithm=hashes.SHA224())
+    headers = signed_headers(BODY, SERIAL, key, weak)
+    assert refused(headers) == "device_certificate_unusable"
 
 
 def test_a_guid_extension_reads_the_same_wrapped_or_raw():

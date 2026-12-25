@@ -1026,13 +1026,32 @@ async def submit_events(
         idempotency_key = (request.headers.get("Idempotency-Key") or "")[:200]
 
         # A signed report's key must belong to this serial. Decided, and
-        # committed, before anything is written, replays included.
+        # committed, before anything is written, replays included. In record the
+        # report goes in as it would without signing, whatever happens here.
+        verdict = None
         if device_identity.enabled():
-            serial_number = device_identity.canonical_serial(cursor, serial_number)
-            verdict = device_identity.admit(
-                cursor, request.headers, raw_body, serial_number, auth["method"]
-            )
-            conn.commit()
+            try:
+                # Only where signing can refuse, or a signature is all the
+                # request has, does it choose the serial number's spelling.
+                if device_identity.may_refuse() or auth["method"] == "device_signature":
+                    serial_number = device_identity.canonical_serial(cursor, serial_number)
+                verdict = device_identity.admit(
+                    cursor, request.headers, raw_body, serial_number, auth["method"]
+                )
+                conn.commit()
+            except Exception as error:
+                if device_identity.may_refuse() or auth["method"] == "device_signature":
+                    raise
+                device_identity.log_failure(error)
+                verdict = None
+                try:
+                    conn.rollback()
+                except Exception:
+                    conn.close()
+                    conn = get_db_connection()
+                cursor = conn.cursor()
+
+        if verdict is not None:
             alerts = [("device_key_changed", alert) for alert in verdict.alerts]
             if verdict.replaced:
                 alerts.append(("device_key_replaced", verdict.replaced))
@@ -1062,7 +1081,7 @@ async def submit_events(
             if verdict.replaced and response is not None:
                 response.headers[device_identity.RECORDED_HEADER] = device_identity.REPLACED_KEY
             # One device cannot use up another's idempotency key.
-            if idempotency_key:
+            if idempotency_key and device_identity.may_refuse():
                 idempotency_key = f"{serial_number}:{idempotency_key}"
 
         def acknowledge_replay():

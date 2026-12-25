@@ -85,6 +85,13 @@ _MAX_KEY_CHARS = 1024
 _MAX_SIGNATURE_CHARS = 1024
 _RSA_BITS = (2048, 4096)
 _MAX_PENDING_PER_SERIAL = 5
+_STRONG_HASHES = (hashes.SHA256, hashes.SHA384, hashes.SHA512)
+_FAILURE_LOG_SECONDS = 300
+
+# What str.strip() removes, for the database to remove too.
+_SQL_SPACES = "E'" + "".join(
+    f"\\u{code:04x}" for code in range(0x3001) if chr(code).isspace()
+) + "'"
 
 
 class CredentialRejected(Exception):
@@ -144,10 +151,39 @@ class Verdict(NamedTuple):
 
 _trust: List[Trust] = []
 _crl_cache: dict = {}
+# Why signing was turned off at startup, when its settings could not be used.
+_config_error: Optional[str] = None
+_failure_logged: Optional[float] = None
 
 
 def enabled() -> bool:
-    return MODE in MODES and MODE != "off"
+    return _config_error is None and MODE in MODES and MODE != "off"
+
+
+def stage() -> str:
+    """The stage in effect, which is off when the settings could not be used."""
+    return MODE if enabled() else "off"
+
+
+def may_refuse() -> bool:
+    """Whether signing is allowed to cost a report. In off and record it never is."""
+    return stage() in ("enforce", "require")
+
+
+def config_error() -> Optional[str]:
+    return _config_error
+
+
+def log_failure(error: Exception) -> None:
+    """Say, at most once in a while, that a report went in unchecked."""
+    global _failure_logged
+    now = time.monotonic()
+    if _failure_logged is None or now - _failure_logged >= _FAILURE_LOG_SECONDS:
+        _failure_logged = now
+        logger.error(
+            "[DEVICE-KEY] The signature check failed; reports are accepted unchecked: %s: %s",
+            type(error).__name__, error,
+        )
 
 
 def enforce_after() -> timedelta:
@@ -163,17 +199,31 @@ def server_names() -> set:
 
 
 def validate_config() -> None:
-    """Load the trust list, and refuse to start on a setting that would not do
-    what it says."""
-    global _trust
+    """Load the trust list and check the settings.
+
+    Off reads none of them. A setting that would not do what it says stops the
+    start under enforce and require, and otherwise turns signing off.
+    """
+    global _trust, _config_error
+    _trust = []
+    _config_error = None
+    _crl_cache.clear()
+    if MODE == "off":
+        return
+    try:
+        _trust = _check_settings()
+    except Exception as error:
+        if MODE in ("enforce", "require"):
+            raise
+        _config_error = str(error)
+        logger.error("[DEVICE-KEY] Signed reports are turned off: %s", error)
+
+
+def _check_settings() -> List[Trust]:
     if MODE not in MODES:
         raise RuntimeError(
             f"DEVICE_CREDENTIALS={MODE!r} is not supported; use one of {', '.join(MODES)}."
         )
-    _trust = []
-    _crl_cache.clear()
-    if not enabled():
-        return
     if APPROVAL not in APPROVALS:
         raise RuntimeError(
             f"DEVICE_KEY_APPROVAL={APPROVAL!r} is not supported; use one of {', '.join(APPROVALS)}."
@@ -184,12 +234,13 @@ def validate_config() -> None:
     ):
         if not value.isdigit() or not least <= int(value) <= most:
             raise RuntimeError(f"{name} must be a whole number from {least} to {most}.")
-    _trust = load_trust()
-    if MODE == "require" and not _trust and APPROVAL == "off":
+    trust = load_trust()
+    if MODE == "require" and not trust and APPROVAL == "off":
         raise RuntimeError(
             "DEVICE_CREDENTIALS=require with no trust list and DEVICE_KEY_APPROVAL=off "
             "would refuse every report."
         )
+    return trust
 
 
 def load_trust() -> List[Trust]:
@@ -553,6 +604,11 @@ def _read_certificate(der: bytes, now: datetime) -> Key:
             raise CredentialRejected(
                 "device_certificate_untrusted", "No listed CA issued this certificate."
             )
+        if not isinstance(certificate.signature_hash_algorithm, _STRONG_HASHES):
+            raise CredentialRejected(
+                "device_certificate_unusable",
+                "The certificate must be signed with SHA-256 or stronger.",
+            )
         if not (certificate.not_valid_before_utc <= now <= certificate.not_valid_after_utc):
             raise CredentialRejected(
                 "device_certificate_expired", "The certificate is expired or not yet valid."
@@ -854,6 +910,15 @@ def _exists(cursor, query: str, parameters: tuple) -> bool:
     return bool(cursor.fetchone()[0])
 
 
+def lock_identity(cursor, issuer: str, identity: str) -> None:
+    """Held to the end of the transaction, so that two serial numbers cannot
+    both find a certificate identity free."""
+    cursor.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+        (f"device-identity:{issuer}\x1f{identity}",),
+    )
+
+
 def _identity_taken(cursor, key: Key, serial: str) -> bool:
     return key.kind == "certificate" and _exists(
         cursor,
@@ -966,6 +1031,31 @@ def _refuse_taken_identity(cursor, key: Key, serial: str, alerts: List[str]) -> 
         )
 
 
+def _make_room_for_claim(cursor, serial: str, kind: str) -> None:
+    """Keep the list of waiting keys short without shutting a later one out.
+
+    The first claim stays, because it is what holds enforcement back. Of the
+    rest, the ones heard from least recently go.
+    """
+    cursor.execute(
+        """
+        DELETE FROM device_credentials WHERE fingerprint IN (
+            SELECT fingerprint FROM device_credentials
+            WHERE serial_number = %s AND kind = %s AND status = 'pending'
+              AND revoked_at IS NULL
+              AND fingerprint <> (
+                  SELECT fingerprint FROM device_credentials
+                  WHERE serial_number = %s AND kind = %s AND status = 'pending'
+                    AND revoked_at IS NULL
+                  ORDER BY first_seen_at, fingerprint LIMIT 1)
+            ORDER BY last_seen_at DESC, first_seen_at DESC, fingerprint
+            OFFSET %s
+        )
+        """,
+        (serial, kind, serial, kind, _MAX_PENDING_PER_SERIAL - 2),
+    )
+
+
 def _bind(cursor, proof: Proof, serial: str, has_credential: bool, alerts: List[str]) -> None:
     """Accept the proof's key for this serial, or say why not.
 
@@ -977,6 +1067,8 @@ def _bind(cursor, proof: Proof, serial: str, has_credential: bool, alerts: List[
         # A second key only ever stands beside a certificate. A bare key can
         # neither add another nor be displaced by one.
         backup = None
+    else:
+        lock_identity(cursor, key.issuer, key.identity)
     row = _row(cursor, key.fingerprint)
     if row is not None and row.revoked:
         raise CredentialRejected("device_key_revoked", "This key has been revoked.")
@@ -1063,16 +1155,13 @@ def _bind(cursor, proof: Proof, serial: str, has_credential: bool, alerts: List[
         raise CredentialRejected(
             "device_key_not_allowed", "This server does not accept self-made keys on their own."
         )
+    if row is not None and row.status == "pending":
+        _touch(cursor, key)
     if row is None and (has_credential or key.identity_is == "serial"):
-        cursor.execute(
-            "SELECT COUNT(*) FROM device_credentials "
-            "WHERE serial_number = %s AND status = 'pending' AND revoked_at IS NULL",
-            (serial,),
-        )
-        if cursor.fetchone()[0] < _MAX_PENDING_PER_SERIAL:
-            _store(cursor, key, serial, "pending", None)
-            if taken:
-                alerts.append(f"The key for {serial} changed; the new one waits for approval.")
+        _make_room_for_claim(cursor, serial, key.kind)
+        _store(cursor, key, serial, "pending", None)
+        if taken:
+            alerts.append(f"The key for {serial} changed; the new one waits for approval.")
     raise CredentialRejected(
         "device_key_pending", "This key is waiting for an administrator's approval."
     )
@@ -1137,11 +1226,27 @@ def is_enforced(cursor, serial: str) -> bool:
     return bool(row and row[0])
 
 
-def _record(cursor, serial: str, signed: bool, method: str, problem: Optional[str]) -> None:
+def _keeps_progress(cursor, serial: str) -> bool:
+    """Whether the serial has a key that more than the passphrase vouches for.
+
+    A self-made key trusted on first use is only as good as the passphrase, so
+    the device's own unsigned reports still have to be able to hold it back.
+    """
+    return _exists(
+        cursor,
+        "serial_number = %s AND status = 'approved' AND revoked_at IS NULL "
+        "AND (kind = 'certificate' OR approved_by IS DISTINCT FROM 'first-use')",
+        (serial,),
+    )
+
+
+def _record(
+    cursor, serial: str, signed: bool, method: str, problem: Optional[str], keep: bool = False
+) -> None:
     """Note how the latest report authenticated.
 
-    An accepted unsigned report starts the count of signed days again, so a
-    serial still reporting without a signature never becomes enforced.
+    An accepted unsigned report starts the count of signed days again unless
+    keep is set.
     """
     cursor.execute(
         """
@@ -1160,7 +1265,7 @@ def _record(cursor, serial: str, signed: bool, method: str, problem: Optional[st
             last_problem = EXCLUDED.last_problem,
             last_problem_at = EXCLUDED.last_problem_at
         """,
-        (serial, method, signed, signed, problem, problem, signed),
+        (serial, method, signed, signed, problem, problem, signed or keep),
     )
 
 
@@ -1243,15 +1348,23 @@ def admit(cursor, headers, body: bytes, serial_number: str, method: str) -> Verd
             )
         return Verdict(rejected, alerts)
 
-    _record(cursor, serial, False, method, noted)
+    keep = _keeps_progress(cursor, serial)
+    if keep:
+        noted = noted or "unsigned_report"
+    _record(cursor, serial, False, method, noted, keep)
     return Verdict(None, alerts, replaced)
 
 
+def serial_sql(column: str) -> str:
+    """SQL: the column spelled as normalize_serial spells it."""
+    return f"UPPER(BTRIM({column}, {_SQL_SPACES}))"
+
+
 def canonical_serial(cursor, serial_number: str) -> str:
-    """The one spelling a report is stored under, so that another spelling of an
-    enforced serial is not a way around its key."""
+    """The one spelling a report is stored under where signing can refuse, so
+    that another spelling of an enforced serial is not a way around its key."""
     cursor.execute(
-        "SELECT serial_number FROM devices WHERE UPPER(TRIM(serial_number)) = %s "
+        f"SELECT serial_number FROM devices WHERE {serial_sql('serial_number')} = %s "
         "ORDER BY (serial_number = %s) DESC, created_at LIMIT 1",
         (normalize_serial(serial_number), serial_number),
     )

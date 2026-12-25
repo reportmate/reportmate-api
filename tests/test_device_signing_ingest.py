@@ -15,6 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.datastructures import Headers
 
 import device_identity
 from tests.test_device_identity import write_crl
@@ -232,7 +233,7 @@ def test_enforcement_starts_after_the_configured_days_of_signing(site):
     assert site.send(other).status_code == 200  # a device that has not been updated
 
 
-def test_a_device_that_still_reports_unsigned_is_never_enforced(site):
+def test_an_unsigned_device_holds_back_a_key_first_use_trusted(site):
     site.configure("enforce", APPROVAL="first-use")
     name, key = serial(), ec_key()
     assert site.send(name, key=key).status_code == 200
@@ -803,3 +804,172 @@ def test_an_admin_cannot_approve_an_identity_bound_elsewhere(site, ca):
         "VALUES (%s, %s, 'certificate', %s, 'test-ca')",
         _fingerprint(key), name, "shared-" + name)
     assert site.admin("approve", fingerprint=_fingerprint(key)).status_code == 409
+
+
+_SIGNING_TABLES = ("device_auth_state", "device_credentials", "device_nonces")
+
+
+@pytest.fixture
+def no_signing_tables(site):
+    """The schema as it is when the upgrade did not run."""
+    for table in _SIGNING_TABLES:
+        site.query(f"ALTER TABLE {table} RENAME TO {table}_away")
+    try:
+        yield
+    finally:
+        for table in _SIGNING_TABLES:
+            site.query(f"ALTER TABLE {table}_away RENAME TO {table}")
+
+
+def _stored(site, name):
+    return site.query("SELECT COUNT(*) FROM devices WHERE serial_number = %s", name)[0][0]
+
+
+def test_record_takes_the_report_when_the_signing_tables_are_missing(
+    site, no_signing_tables, caplog, monkeypatch
+):
+    monkeypatch.setattr(device_identity, "_failure_logged", None)
+    site.configure("record", APPROVAL="first-use")
+    name, other = serial(), serial()
+    assert site.send(name).status_code == 200
+    assert site.send(other, key=ec_key()).status_code == 200
+    assert _stored(site, name) == 1 and _stored(site, other) == 1
+    assert caplog.text.count("reports are accepted unchecked") == 1
+    # With nothing but a signature, what cannot be checked is not let in.
+    assert site.send(serial(), key=ec_key(), passphrase=False).status_code == 401
+
+
+def test_enforce_does_not_take_a_report_it_cannot_check(site, no_signing_tables):
+    site.configure("enforce", APPROVAL="first-use")
+    name = serial()
+    assert site.send(name).status_code == 500
+    assert _stored(site, name) == 0
+
+
+@pytest.mark.parametrize("mode", ["off", "record"])
+def test_a_device_is_deleted_when_the_signing_tables_are_missing(site, mode):
+    site.configure("off")
+    name = serial()
+    assert site.send(name).status_code == 200
+    for table in _SIGNING_TABLES:
+        site.query(f"ALTER TABLE {table} RENAME TO {table}_away")
+    try:
+        site.configure(mode)
+        assert site.client.delete(f"/api/v1/device/{name}?confirm=true",
+                                  headers=ADMIN).status_code == 200
+    finally:
+        for table in _SIGNING_TABLES:
+            site.query(f"ALTER TABLE {table}_away RENAME TO {table}")
+    assert _stored(site, name) == 0
+
+
+def test_status_says_the_stage_without_reading_the_signing_tables(site, no_signing_tables):
+    site.configure("record", TRUST_JSON="{")
+    status = site.client.get(f"{ADMIN_API}/status", headers=ADMIN).json()
+    assert status["configured"] == "record" and status["stage"] == "off"
+    assert "could not be read" in status["configError"]
+    assert status["migrations"] in ("current", "failed", "not_run")
+    assert site.client.get(f"{ADMIN_API}/status", headers=PASSPHRASE).status_code == 403
+
+
+def test_record_stores_the_serial_as_off_does(site):
+    name = serial()
+    site.configure("off")
+    assert site.send(name).status_code == 200
+    spelled = f"{name.lower()} "
+    site.configure("record")
+    assert site.send(spelled).status_code == 200
+    assert _stored(site, spelled) == 1 and _stored(site, name) == 1
+
+
+@pytest.mark.parametrize("first,then", [("off", "record"), ("record", "off")])
+def test_a_retry_across_the_switch_is_still_a_duplicate(site, first, then):
+    name = serial()
+    retry = {"Idempotency-Key": uuid.uuid4().hex}
+    body = site.body(name)
+    site.configure(first)
+    assert site.send(name, body=body, headers=retry).status_code == 200
+    site.configure(then)
+    assert site.send(name, body=body, headers=retry).json()["status"] == "duplicate"
+
+
+@pytest.mark.parametrize("space", ["\t", "\n", "\u00a0"])
+def test_a_stored_serial_with_odd_whitespace_is_still_the_same_device(site, space):
+    name = serial()
+    site.configure("off")
+    assert site.send(name + space).status_code == 200
+    site.configure("enforce", APPROVAL="first-use")
+    assert site.send(name, key=ec_key()).status_code == 200
+    assert site.query("SELECT COUNT(*) FROM devices WHERE serial_number LIKE %s",
+                      name + "%")[0][0] == 1
+    assert site.device(name + space)["signs"]
+
+
+@pytest.mark.parametrize("how", ["certificate", "approved key"])
+def test_unsigned_reports_do_not_reset_a_vouched_for_device(site, ca, how):
+    site.configure("enforce", APPROVAL="manual")
+    name, key = serial(), ec_key()
+    certificate = make_certificate(ca, key, f"id-{name}") if how == "certificate" else None
+    assert site.send(name, key=key, certificate=certificate).status_code == 200
+    if how == "approved key":
+        assert site.admin("approve", fingerprint=_fingerprint(key)).status_code == 200
+        assert site.send(name, key=key).status_code == 200
+    site.days_pass(name, 30)
+    assert site.send(name).status_code == 200
+    assert site.device(name)["lastProblem"] == "unsigned_report"
+    assert site.send(name, key=key, certificate=certificate).status_code == 200
+    assert site.device(name)["enforced"]
+    assert site.send(name).status_code == 403
+
+
+def test_junk_claims_do_not_shut_the_real_key_out(site):
+    site.configure("record", APPROVAL="manual")
+    name, first, real = serial(), ec_key(), ec_key()
+    assert site.send(name, key=first).status_code == 200
+    for _ in range(8):
+        assert site.send(name, key=ec_key()).status_code == 200
+    assert site.send(name, key=real).status_code == 200
+    waiting = {k["fingerprint"] for k in site.keys(name) if k["status"] == "pending"}
+    assert len(waiting) == 5
+    # The first claim stays, and so does whichever was heard from last.
+    assert {_fingerprint(first), _fingerprint(real)} <= waiting
+    for _ in range(3):
+        assert site.send(name, key=ec_key()).status_code == 200
+        assert site.send(name, key=real).status_code == 200
+    assert _fingerprint(real) in {k["fingerprint"] for k in site.keys(name)}
+
+
+def test_a_revoked_key_is_approved_only_on_purpose(site, caplog):
+    site.configure("require", APPROVAL="first-use")
+    name, key = serial(), ec_key()
+    assert site.send(name, key=key).status_code == 200
+    assert site.admin("revoke", fingerprint=_fingerprint(key)).status_code == 200
+    assert site.admin("approve", fingerprint=_fingerprint(key)).status_code == 409
+    assert site.send(name, key=key).status_code == 403
+    assert site.admin("approve", fingerprint=_fingerprint(key),
+                      overrideRevocation=True).status_code == 200
+    assert "Revocation of key" in caplog.text
+    assert site.send(name, key=key).status_code == 200
+
+
+def test_two_serials_cannot_claim_one_identity_at_once(site, database, ca):
+    import threading
+
+    site.configure("require")
+    name, other, key, theirs = serial(), serial(), ec_key(), ec_key()
+    identity = "twin-" + name
+    body = site.body(name)
+    headers = signed_headers(body, name, key, make_certificate(ca, key, identity))
+    conn = _connect(database)
+    cursor = conn.cursor()
+    assert device_identity.admit(cursor, Headers(headers), body, name, "passphrase").rejected is None
+    codes = []
+    second = threading.Thread(target=lambda: codes.append(site.send(
+        other, key=theirs, certificate=make_certificate(ca, theirs, identity)).status_code))
+    second.start()
+    second.join(2)
+    waited = second.is_alive()
+    conn.commit()
+    conn.close()
+    second.join(30)
+    assert waited and codes == [403]
