@@ -93,7 +93,7 @@ async def audit_admin_writes(request: Request, call_next):
         return response
     finally:
         auth = getattr(request.state, "principal", None)
-        method, path = request.method, request.url.path
+        method, path = request.method, request.scope["path"]
         if (
             auth
             and method in ("POST", "PUT", "PATCH", "DELETE")

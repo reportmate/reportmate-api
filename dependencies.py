@@ -542,7 +542,7 @@ def _accepted_scopes(method: str, path: str) -> tuple:
 
 def _enforce_scope(request: Request, scopes) -> None:
     """Raise 403 if the authenticated principal lacks the required scope."""
-    accepted = _accepted_scopes(request.method, request.url.path)
+    accepted = _accepted_scopes(request.method, request.scope["path"])
     required = accepted[0]
     if not any(s in (scopes or []) for s in accepted):
         raise HTTPException(
@@ -875,7 +875,7 @@ def record_ingest_failure(
 
 
 def _is_ingest_request(request: Request) -> bool:
-    return request.method == "POST" and request.url.path.rstrip("/").endswith("/events")
+    return request.method == "POST" and request.scope["path"].rstrip("/").endswith("/events")
 
 
 async def _record_auth_failure(
