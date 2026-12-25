@@ -302,7 +302,6 @@ def preload_sql_queries():
         "devices/get_device",
         "devices/get_device_module",
         "devices/get_device_profiles",
-        "devices/get_policies_by_hash",
         "devices/get_installs_log",
         "devices/get_device_id",
         "devices/get_serial_number",
