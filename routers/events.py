@@ -17,7 +17,6 @@ from slowapi.util import get_remote_address
 
 from starlette.requests import ClientDisconnect
 
-import device_identity
 from install_status import (
     install_issue_counts as _install_issue_counts,
     run_event_is_moot as _run_event_is_moot,
@@ -801,8 +800,8 @@ def get_event_payload(event_id: int):
         logger.error(f"Failed to get event payload: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to retrieve event payload: {str(e)}")
 
-@router.post("/events", tags=["events"])
-async def submit_events(request: Request, auth: dict = Depends(verify_authentication)):
+@router.post("/events", dependencies=[Depends(verify_authentication)], tags=["events"])
+async def submit_events(request: Request):
     """
     Submit device events and unified module data.
     
@@ -1012,26 +1011,6 @@ async def submit_events(request: Request, auth: dict = Depends(verify_authentica
         # Connect to database
         conn = get_db_connection()
         cursor = conn.cursor()
-
-        # A device certificate, when one is sent, must belong to this serial.
-        # Checked before anything is written, replays included.
-        certificate = None
-        if device_identity.enabled():
-            try:
-                certificate = device_identity.read_certificate(request.headers)
-                if certificate:
-                    device_identity.check_binding(cursor, certificate, serial_number)
-            except device_identity.CredentialRejected as rejected:
-                conn.close()
-                logger.warning(f"Refused report for {serial_number}: {rejected.reason}")
-                _reject_ingest(
-                    request, payload,
-                    reason=rejected.reason,
-                    status_code=rejected.status_code,
-                    detail=rejected.detail,
-                )
-            # Everything below is stored under the same serial that was checked.
-            serial_number = device_identity.canonical_serial(cursor, serial_number, certificate)
 
         # Idempotency: a client retrying the same submission (network flap,
         # timeout after the server processed but before the client saw the
@@ -1627,11 +1606,6 @@ async def submit_events(request: Request, auth: dict = Depends(verify_authentica
                 EXCLUDED.last_accepted_at
             )
         """, (serial_number,))
-
-        if device_identity.enabled():
-            device_identity.record_checkin(
-                cursor, serial_number, certificate, auth["method"]
-            )
 
         # Two copies of one submission can arrive together. The insert waits for
         # the other to finish, and the loser drops its events.
