@@ -50,6 +50,35 @@ def make_ca(name="Test Device CA"):
     return key, certificate
 
 
+def with_negative_serial(ca):
+    """The CA again with a serial number that is not positive, as some real ones have.
+
+    The library will not build one, so the top bit of the serial is set in the
+    encoded certificate and the result is signed again.
+    """
+    key, _ = ca
+    name = _name("Negative Serial CA")
+    serial = 0x40 << 120
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(serial)
+        .not_valid_before(now() - dt.timedelta(days=1))
+        .not_valid_after(now() + dt.timedelta(days=900))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    original = certificate.tbs_certificate_bytes
+    encoded = serial.to_bytes(16, "big")
+    changed = original.replace(encoded, bytes([0xC0]) + encoded[1:])
+    signature = certificate.signature
+    der = certificate.public_bytes(serialization.Encoding.DER)
+    der = der.replace(original, changed).replace(signature, sign(key, changed))
+    return key, x509.load_der_x509_certificate(der)
+
+
 def make_certificate(
     ca, key, common_name, *, days=365, start=-1, client_auth=True, is_ca=False, tenant=TENANT
 ):

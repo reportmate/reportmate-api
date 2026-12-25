@@ -13,7 +13,7 @@ from starlette.datastructures import Headers
 import device_identity
 from tests.device_signing_support import (
     TENANT, TENANT_OID, b64, ec_key, make_ca, make_certificate, now, public_der,
-    rsa_key, sign, signed_headers, trust_json,
+    rsa_key, sign, signed_headers, trust_json, with_negative_serial,
 )
 
 BODY = b'{"metadata": {"serialNumber": "ABC123456"}}'
@@ -192,6 +192,17 @@ def test_a_certificate_is_untrusted_without_a_trust_list(configure, ca):
     private = ec_key()
     certificate = make_certificate(ca, private, "d")
     assert refused(signed_headers(BODY, SERIAL, private, certificate)) == "device_certificate_untrusted"
+
+
+def test_a_ca_with_a_serial_number_that_is_not_positive_is_still_loaded(configure, ca):
+    # See requirements.txt: if this fails after a cryptography upgrade, a site that
+    # lists such a CA would no longer start.
+    authority = with_negative_serial(ca)
+    assert authority[1].serial_number < 0
+    configure(TRUST_JSON=trust_json(authority))
+    private = ec_key()
+    certificate = make_certificate(authority, private, "device-1")
+    assert verify(signed_headers(BODY, SERIAL, private, certificate))
 
 
 def test_the_issuers_revocation_list_is_honoured_and_reread(configure, ca, tmp_path):

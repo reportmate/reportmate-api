@@ -7,7 +7,12 @@ dbutils>=3.1.0
 python-multipart>=0.0.6
 slowapi>=0.1.9
 PyJWT[crypto]>=2.15.0
-cryptography>=42
+# Signed reports load the CA certificates a site lists. Some device CAs in wide use
+# have a serial number that is not positive, which RFC 5280 forbids: releases up to
+# 51 load them with a warning and say a later one will refuse. A refusal would stop
+# the API starting, so raise this bound only when tests/test_device_identity.py
+# still passes on the newer release.
+cryptography>=42,<52
 prometheus-client>=0.20
 alembic>=1.13
 sqlalchemy>=2.0
