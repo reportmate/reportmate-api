@@ -61,7 +61,7 @@ A certificate must be in date, be marked for client authentication, and not be a
 
 - The first key accepted for a serial number is trusted, when the report also carries the passphrase (or a certificate names the serial number itself). A self-made key also needs `DEVICE_KEY_APPROVAL=first-use`.
 - A renewed certificate from the same issuer with the same identity replaces the old one without asking.
-- A device that signs with a certificate and its own key at once has both trusted, so it can fall back from one to the other. If only one of them is already trusted, it vouches for the other.
+- A device that signs with a certificate and its own key at once has both trusted, so it can fall back from one to the other. If only one of them is already trusted, it vouches for the other. A second key only counts beside a certificate.
 - Any other key for a serial number that already has or had one waits for an admin, and is listed under ingest failures as `device_key_changed`.
 - A key answers for one serial number only.
 
@@ -134,24 +134,32 @@ The client adds these headers to the report it already sends:
 |---|---|
 | `X-Device-Certificate` or `X-Device-Key` | The certificate, or the public key, DER in base64 |
 | `X-Device-Signature` | The signature in base64 |
-| `X-Device-Backup-Certificate` or `-Key`, `X-Device-Backup-Signature` | The second key, signing the same text |
+| `X-Device-Backup-Key`, `X-Device-Backup-Signature` | The second key (always a bare public key), signing the same text |
 | `X-Device-Timestamp` | Unix time in seconds |
 | `X-Device-Nonce` | 16 to 64 random characters |
 | `X-Device-Server` | The host name the client sent to |
 | `X-Device-Serial` | The serial number (already sent) |
 
-The signed text is these lines joined with a line feed, with no line feed at the end:
+The signed text is these lines joined with a line feed, with no line feed at the end. Both keys sign the same text:
 
 ```
-ReportMate-Signature-v1
+ReportMate-Signature-v2
 POST
 /api/v1/events
 <SHA-256 of the body exactly as sent, after compression, lower case hex>
+<Content-Encoding, lower case, or identity>
+<Idempotency-Key, or an empty line>
 <serial number, trimmed, upper case>
 <timestamp>
 <nonce>
 <server, lower case>
+<SHA-256 of the signing certificate or public key, DER, lower case hex>
+<SHA-256 of the second public key, DER, lower case hex, or none>
 ```
+
+Because each key's hash is in the text, neither can be swapped, added or removed on the way. A second key is trusted only when the first signature names it and the second key has signed too.
+
+Every header the server acts on is covered: the certificate or key, the second key, the timestamp, nonce, server, serial number, `Content-Encoding` and `Idempotency-Key`. The two signature headers are the signatures themselves. `X-Device-Uuid`, `X-Device-Name`, `X-Platform` and `X-Client-Version` only label rejected check-ins in the failure list, and are not signed. The passphrase and API key headers authenticate on their own.
 
 RSA signatures are PKCS #1 v1.5 with SHA-256; ECDSA signatures are SHA-256 in DER form. The algorithm follows from the key. A signature is accepted once, inside the clock window. It does not use TLS client certificates, so any reverse proxy or load balancer can stay in front; its request header limit must fit two certificates (8 KB per header line is enough), and it must pass the request body through unchanged.
 

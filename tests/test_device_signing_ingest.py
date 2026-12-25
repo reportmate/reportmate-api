@@ -5,6 +5,7 @@ that one and drops it afterwards.
 """
 
 import gzip
+import hashlib
 import json
 import os
 import ssl
@@ -16,7 +17,7 @@ from fastapi.testclient import TestClient
 
 import device_identity
 from tests.device_signing_support import (
-    ec_key, make_ca, make_certificate, rsa_key, signed_headers, trust_json,
+    b64, ec_key, make_ca, make_certificate, public_der, rsa_key, sign, signed_headers, trust_json,
 )
 
 _TEST_DB = os.getenv("TEST_DATABASE_URL")
@@ -110,7 +111,7 @@ def site(database, monkeypatch, ca):
             device_identity.validate_config()
 
         def send(self, serial, key=None, certificate=None, backup=None,
-                 backup_certificate=None, passphrase=True, headers=None, compress=False,
+                 passphrase=True, headers=None, compress=False,
                  body=None):
             body = body or self.body(serial)
             sent = {"Content-Type": "application/json"}
@@ -119,7 +120,7 @@ def site(database, monkeypatch, ca):
                 sent["Content-Encoding"] = "gzip"
             if key is not None:
                 sent.update(signed_headers(body, serial, key, certificate, backup,
-                                           backup_certificate))
+                                           encoding=sent.get("Content-Encoding", "")))
             sent.update(headers or {})
             if passphrase:
                 sent.update(PASSPHRASE)
@@ -162,6 +163,10 @@ def site(database, monkeypatch, ca):
     yield Site()
     monkeypatch.undo()
     device_identity.validate_config()
+
+
+def _fingerprint(key):
+    return hashlib.sha256(public_der(key)).hexdigest()
 
 
 def serial():
@@ -436,3 +441,63 @@ def test_a_certificate_alone_cannot_leave_claims_on_other_serials(site, ca):
     assert site.send(name, key=stranger, certificate=other,
                      passphrase=False).status_code == 403
     assert [k["status"] for k in site.keys(name)] == ["approved"]
+
+
+def test_nobody_in_between_can_enrol_a_second_key(site, ca):
+    site.configure("record")
+    name, agent, own, thief = serial(), ec_key(), ec_key(), ec_key()
+    certificate = make_certificate(ca, agent, f"id-{name}")
+    body = site.body(name)
+    real = signed_headers(body, name, agent, certificate, backup=own)
+
+    def extra_key():
+        forged = signed_headers(body, name, agent, certificate, backup=thief,
+                                nonce=real["X-Device-Nonce"],
+                                timestamp=int(real["X-Device-Timestamp"]))
+        return {k: v for k, v in forged.items() if k.startswith("X-Device-Backup")}
+
+    def old_version():
+        old = "\n".join((
+            "ReportMate-Signature-v1", "POST", "/api/v1/events",
+            hashlib.sha256(body).hexdigest(), name, real["X-Device-Timestamp"],
+            real["X-Device-Nonce"], real["X-Device-Server"])).encode()
+        return {**real, "X-Device-Signature": b64(sign(agent, old)),
+                "X-Device-Backup-Signature": b64(sign(own, old))}
+
+    stripped = {k: v for k, v in real.items() if not k.startswith("X-Device-Backup")}
+    for headers in ({**real, **extra_key()}, stripped, {**stripped, **extra_key()},
+                    old_version()):
+        # Record mode keeps the report and trusts nothing from it.
+        assert site.send(name, body=body, headers=headers).status_code == 200
+        assert site.keys(name) == []
+    assert site.send(name, body=body, headers=real).status_code == 200
+    assert sorted(k["kind"] for k in site.keys(name)) == ["certificate", "key"]
+
+
+def test_a_captured_report_cannot_move_the_second_key_to_another_first_key(site, ca):
+    site.configure("require")
+    name, agent, own, thief = serial(), ec_key(), ec_key(), ec_key()
+    certificate = make_certificate(ca, agent, f"id-{name}")
+    body = site.body(name)
+    assert site.send(name, key=agent, certificate=certificate, backup=own).status_code == 200
+    captured = signed_headers(body, name, agent, certificate, backup=own)
+    # Someone with a certificate from the same CA signs the captured report and
+    # keeps the device's second signature.
+    forged = signed_headers(body, name, thief, make_certificate(ca, thief, "id-thief"),
+                            backup=own, nonce=captured["X-Device-Nonce"],
+                            timestamp=int(captured["X-Device-Timestamp"]))
+    forged["X-Device-Backup-Signature"] = captured["X-Device-Backup-Signature"]
+    for passphrase in (False, True):
+        response = site.send(name, body=body, headers=forged, passphrase=passphrase)
+        assert response.status_code == 403
+    assert _fingerprint(thief) not in {
+        k["fingerprint"] for k in site.keys(name) if k["status"] == "approved"}
+    assert len([k for k in site.keys(name) if k["status"] == "approved"]) == 2
+
+
+def test_a_bare_key_cannot_add_or_give_way_to_a_second_key(site):
+    site.configure("require", APPROVAL="first-use")
+    name, key, other = serial(), ec_key(), ec_key()
+    assert site.send(name, key=key, backup=other).status_code == 200
+    assert [k["fingerprint"] for k in site.keys(name)] == [_fingerprint(key)]
+    assert site.send(name, key=other, backup=key).status_code == 403

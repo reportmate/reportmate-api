@@ -1,6 +1,7 @@
 """Signature and certificate checks for signed reports (no database)."""
 
 import datetime as dt
+import hashlib
 import time
 
 import pytest
@@ -60,13 +61,25 @@ def test_signed_text_is_the_one_the_clients_build():
     # The same vector is asserted by the Windows and macOS clients.
     text = device_identity.signed_text(
         b"report", " abc123 ", "1790000000", "00112233445566778899aabbccddeeff",
-        "Reports.Example.org",
+        "Reports.Example.org", b"primary", b"backup", "GZIP", "key-1",
     )
     assert text == (
-        b"ReportMate-Signature-v1\nPOST\n/api/v1/events\n"
+        b"ReportMate-Signature-v2\n"
+        b"POST\n"
+        b"/api/v1/events\n"
         b"845e91831319e89c4d656bdb80c278ac09a7230d61e5dfd2e1b1fbb436ac8917\n"
-        b"ABC123\n1790000000\n00112233445566778899aabbccddeeff\nreports.example.org"
+        b"gzip\n"
+        b"key-1\n"
+        b"ABC123\n"
+        b"1790000000\n"
+        b"00112233445566778899aabbccddeeff\n"
+        b"reports.example.org\n"
+        b"986a1b7135f4986150aa5fa0028feeaa66cdaf3ed6a00a355dd86e042f7fb494\n"
+        b"54d00d867758cef816bc4685f58e327b949712b07ebd17c3485f3ffc9e9f5133"
     )
+    alone = device_identity.signed_text(b"report", "ABC123", "1", "n", "s", b"primary")
+    assert alone.split(b"\n")[4:6] == [b"identity", b""]
+    assert alone.endswith(b"\nnone")
 
 
 @pytest.mark.parametrize("make", [ec_key, rsa_key])
@@ -236,3 +249,61 @@ def test_a_guid_extension_reads_the_same_wrapped_or_raw():
     assert TENANT in device_identity._extension_forms(raw)
     assert TENANT in device_identity._extension_forms(b"\x04\x10" + raw)
     assert "device-1" in device_identity._extension_forms(b"\x0c\x08device-1")
+
+
+def test_a_swapped_second_key_breaks_the_first_signature(configure, key):
+    headers = signed_headers(BODY, SERIAL, key, backup=ec_key())
+    other = signed_headers(BODY, SERIAL, ec_key(), backup=ec_key(),
+                           nonce=headers["X-Device-Nonce"],
+                           timestamp=int(headers["X-Device-Timestamp"]))
+    swapped = {**headers,
+               "X-Device-Backup-Key": other["X-Device-Backup-Key"],
+               "X-Device-Backup-Signature": other["X-Device-Backup-Signature"]}
+    assert refused(swapped) == "device_signature_invalid"
+
+
+def test_second_key_headers_cannot_be_stripped_or_added(configure, key):
+    with_backup = signed_headers(BODY, SERIAL, key, backup=ec_key())
+    stripped = {k: v for k, v in with_backup.items() if not k.startswith("X-Device-Backup")}
+    assert refused(stripped) == "device_signature_invalid"
+    alone = signed_headers(BODY, SERIAL, key)
+    added = {**alone,
+             "X-Device-Backup-Key": with_backup["X-Device-Backup-Key"],
+             "X-Device-Backup-Signature": with_backup["X-Device-Backup-Signature"]}
+    assert refused(added) == "device_signature_invalid"
+
+
+def test_a_second_key_cannot_be_moved_to_another_first_key(configure, key):
+    """Someone with a captured report signs it with their own key and keeps the
+    device's second signature, hoping the second key vouches for theirs."""
+    own = ec_key()
+    captured = signed_headers(BODY, SERIAL, key, backup=own)
+    thief = signed_headers(BODY, SERIAL, ec_key(), backup=own,
+                           nonce=captured["X-Device-Nonce"],
+                           timestamp=int(captured["X-Device-Timestamp"]))
+    forged = {**thief, "X-Device-Backup-Signature": captured["X-Device-Backup-Signature"]}
+    assert verify(forged).backup is None
+
+
+@pytest.mark.parametrize("change", [
+    {"Content-Encoding": "deflate"},
+    {"Idempotency-Key": "another"},
+])
+def test_other_headers_the_server_acts_on_are_signed(configure, key, change):
+    headers = signed_headers(BODY, SERIAL, key, encoding="gzip", idempotency_key="one")
+    assert verify(headers)
+    assert refused({**headers, **change}) == "device_signature_invalid"
+    assert refused({k: v for k, v in headers.items() if k not in change}) == "device_signature_invalid"
+
+
+def test_the_earlier_signature_version_is_not_accepted(configure, key):
+    own = ec_key()
+    headers = signed_headers(BODY, SERIAL, key, backup=own)
+    old = "\n".join((
+        "ReportMate-Signature-v1", "POST", "/api/v1/events",
+        hashlib.sha256(BODY).hexdigest(), SERIAL, headers["X-Device-Timestamp"],
+        headers["X-Device-Nonce"], headers["X-Device-Server"],
+    )).encode()
+    headers["X-Device-Signature"] = b64(sign(key, old))
+    headers["X-Device-Backup-Signature"] = b64(sign(own, old))
+    assert refused(headers) == "device_signature_invalid"

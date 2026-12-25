@@ -48,23 +48,25 @@ TRUST_JSON = os.getenv("DEVICE_TRUST_JSON", "").strip()
 #: server is not accepted, so it cannot be passed on from one server to another.
 SERVER_NAMES = os.getenv("DEVICE_SERVER_NAMES", "").strip()
 
-SIGNATURE_VERSION = "ReportMate-Signature-v1"
+SIGNATURE_VERSION = "ReportMate-Signature-v2"
 SIGNED_PATH = "/api/v1/events"
 
 CERTIFICATE_HEADER = "X-Device-Certificate"
 KEY_HEADER = "X-Device-Key"
 SIGNATURE_HEADER = "X-Device-Signature"
-BACKUP_CERTIFICATE_HEADER = "X-Device-Backup-Certificate"
 BACKUP_KEY_HEADER = "X-Device-Backup-Key"
 BACKUP_SIGNATURE_HEADER = "X-Device-Backup-Signature"
 TIMESTAMP_HEADER = "X-Device-Timestamp"
 NONCE_HEADER = "X-Device-Nonce"
 SERIAL_HEADER = "X-Device-Serial"
 SERVER_HEADER = "X-Device-Server"
+# Not signature headers, but the handler acts on them, so they are signed too.
+ENCODING_HEADER = "Content-Encoding"
+IDEMPOTENCY_HEADER = "Idempotency-Key"
 
 _PROOF_HEADERS = (
     CERTIFICATE_HEADER, KEY_HEADER, SIGNATURE_HEADER,
-    BACKUP_CERTIFICATE_HEADER, BACKUP_KEY_HEADER, BACKUP_SIGNATURE_HEADER,
+    BACKUP_KEY_HEADER, BACKUP_SIGNATURE_HEADER,
 )
 
 # Bounds on what is read before anything has been authenticated.
@@ -336,17 +338,36 @@ def present(headers) -> bool:
     return any(headers.get(name) for name in _PROOF_HEADERS)
 
 
-def signed_text(body: bytes, serial_number: str, timestamp: str, nonce: str, server: str) -> bytes:
+def signed_text(
+    body: bytes,
+    serial_number: str,
+    timestamp: str,
+    nonce: str,
+    server: str,
+    key_der: bytes,
+    backup_key_der: Optional[bytes] = None,
+    content_encoding: str = "",
+    idempotency_key: str = "",
+) -> bytes:
+    """What both keys sign.
+
+    It covers the certificate or key that signs and the second key, so neither
+    can be swapped, added or taken away without breaking the signatures.
+    """
     return "\n".join(
         (
             SIGNATURE_VERSION,
             "POST",
             SIGNED_PATH,
             hashlib.sha256(body).hexdigest(),
+            content_encoding.strip().lower() or "identity",
+            idempotency_key.strip(),
             normalize_serial(serial_number),
             timestamp,
             nonce,
             server.lower(),
+            hashlib.sha256(key_der).hexdigest(),
+            "none" if backup_key_der is None else hashlib.sha256(backup_key_der).hexdigest(),
         )
     ).encode("utf-8")
 
@@ -511,21 +532,31 @@ def _read_bare_key(der: bytes) -> Key:
     )
 
 
-def _read_key(headers, certificate_header, key_header, signature_header, text, now) -> Optional[Key]:
-    certificate = _one(headers, certificate_header, _MAX_CERTIFICATE_CHARS)
-    bare = _one(headers, key_header, _MAX_KEY_CHARS)
-    signature = _one(headers, signature_header, _MAX_SIGNATURE_CHARS)
-    if not (certificate or bare or signature):
-        return None
-    if bool(certificate) == bool(bare) or not signature:
+def _key_material(headers) -> tuple:
+    """The signing certificate or key and the second key, as sent."""
+    certificate = _one(headers, CERTIFICATE_HEADER, _MAX_CERTIFICATE_CHARS)
+    bare = _one(headers, KEY_HEADER, _MAX_KEY_CHARS)
+    if bool(certificate) == bool(bare):
         raise CredentialRejected(
             "device_signature_malformed",
-            f"Send {signature_header} with one of {certificate_header} or {key_header}.",
+            f"Send one of {CERTIFICATE_HEADER} or {KEY_HEADER}.",
             400,
         )
-    signature_bytes = _decode(signature, signature_header)
-    if certificate:
-        der = _decode(certificate, certificate_header)
+    primary = _decode(certificate, CERTIFICATE_HEADER) if certificate else _decode(bare, KEY_HEADER)
+    backup = _one(headers, BACKUP_KEY_HEADER, _MAX_KEY_CHARS)
+    return bool(certificate), primary, _decode(backup, BACKUP_KEY_HEADER) if backup else None
+
+
+def _signature(headers, name: str) -> bytes:
+    value = _one(headers, name, _MAX_SIGNATURE_CHARS)
+    if not value:
+        raise CredentialRejected("device_signature_malformed", f"{name} is missing.", 400)
+    return _decode(value, name)
+
+
+def _read_primary(headers, is_certificate: bool, der: bytes, text: bytes, now) -> Key:
+    signature = _signature(headers, SIGNATURE_HEADER)
+    if is_certificate:
         try:
             public_key = x509.load_der_x509_certificate(der).public_key()
         except Exception:
@@ -533,11 +564,17 @@ def _read_key(headers, certificate_header, key_header, signature_header, text, n
                 "device_certificate_unusable", "The certificate could not be read."
             )
         _check_key_type(public_key)
-        _verify_signature(public_key, signature_bytes, text)
+        _verify_signature(public_key, signature, text)
         return _read_certificate(der, now)
-    der = _decode(bare, key_header)
     key = _read_bare_key(der)
-    _verify_signature(serialization.load_der_public_key(der), signature_bytes, text)
+    _verify_signature(serialization.load_der_public_key(der), signature, text)
+    return key
+
+
+def _read_backup(headers, der: bytes, text: bytes) -> Key:
+    signature = _signature(headers, BACKUP_SIGNATURE_HEADER)
+    key = _read_bare_key(der)
+    _verify_signature(serialization.load_der_public_key(der), signature, text)
     return key
 
 
@@ -570,20 +607,21 @@ def verify(headers, body: bytes, now: Optional[float] = None) -> Proof:
         raise CredentialRejected(
             "device_signature_other_server", "The report was signed for another server name.", 401
         )
-    text = signed_text(body, serial, timestamp, nonce, server)
+    is_certificate, primary_der, backup_der = _key_material(headers)
+    text = signed_text(
+        body, serial, timestamp, nonce, server, primary_der, backup_der,
+        _one(headers, ENCODING_HEADER, 32), _one(headers, IDEMPOTENCY_HEADER, 512),
+    )
     moment = datetime.fromtimestamp(now, timezone.utc)
-    primary = _read_key(headers, CERTIFICATE_HEADER, KEY_HEADER, SIGNATURE_HEADER, text, moment)
-    if primary is None:
-        raise CredentialRejected("device_signature_malformed", "The report is not signed.", 400)
-    try:
-        backup = _read_key(
-            headers, BACKUP_CERTIFICATE_HEADER, BACKUP_KEY_HEADER, BACKUP_SIGNATURE_HEADER,
-            text, moment,
-        )
-    except CredentialRejected as rejected:
-        # The second key is a convenience; it never costs the report its first.
-        logger.warning("[DEVICE-KEY] Second key ignored for %s: %s", serial, rejected.reason)
-        backup = None
+    primary = _read_primary(headers, is_certificate, primary_der, text, moment)
+    backup = None
+    if backup_der is not None:
+        try:
+            # Only a key the first signature names, holding its private half.
+            backup = _read_backup(headers, backup_der, text)
+        except CredentialRejected as rejected:
+            # The second key is a convenience; it never costs the report its first.
+            logger.warning("[DEVICE-KEY] Second key ignored for %s: %s", serial, rejected.reason)
     if backup and backup.fingerprint == primary.fingerprint:
         backup = None
     return Proof(primary, backup, nonce, serial)
@@ -691,6 +729,10 @@ def _bind(cursor, proof: Proof, serial: str, has_credential: bool, alerts: List[
     admin to approve.
     """
     key, backup = proof.primary, proof.backup
+    if key.kind != "certificate":
+        # A second key only ever stands beside a certificate. A bare key can
+        # neither add another nor be displaced by one.
+        backup = None
     row = _row(cursor, key.fingerprint)
     if row is not None and row.revoked:
         raise CredentialRejected("device_key_revoked", "This key has been revoked.")
@@ -773,11 +815,11 @@ def _bind(cursor, proof: Proof, serial: str, has_credential: bool, alerts: List[
     )
 
 
-def _claim_nonce(cursor, nonce: str, fingerprint: str) -> bool:
+def _claim_nonce(cursor, nonce: str, serial: str) -> bool:
     cursor.execute(
         "INSERT INTO device_nonces (nonce) VALUES (%s) ON CONFLICT (nonce) DO NOTHING "
         "RETURNING nonce",
-        (f"{fingerprint[:32]}:{nonce}",),
+        (f"{serial}:{nonce}",),
     )
     claimed = cursor.fetchone() is not None
     if claimed and nonce[-1] in "0123":
@@ -795,13 +837,8 @@ def may_authenticate(cursor, proof: Proof) -> bool:
     seen gets no further."""
     if proof.primary.kind == "certificate":
         return True
-    for key in (proof.primary, proof.backup):
-        if key is None:
-            continue
-        row = _row(cursor, key.fingerprint)
-        if row is not None and row.status == "approved" and not row.revoked:
-            return True
-    return False
+    row = _row(cursor, proof.primary.fingerprint)
+    return row is not None and row.status == "approved" and not row.revoked
 
 
 def contested_clause(state: str) -> str:
@@ -892,7 +929,7 @@ def admit(cursor, headers, body: bytes, serial_number: str, method: str) -> Verd
             known = has_credential or proof.primary.kind == "certificate" or (
                 _row(cursor, proof.primary.fingerprint) is not None
             )
-            if known and not _claim_nonce(cursor, proof.nonce, proof.primary.fingerprint):
+            if known and not _claim_nonce(cursor, proof.nonce, serial):
                 raise CredentialRejected(
                     "device_signature_replayed", "This signature has already been used.", 401
                 )

@@ -102,29 +102,33 @@ def b64(data):
 
 
 def signed_headers(
-    body, serial, key, certificate=None, backup=None, backup_certificate=None,
+    body, serial, key, certificate=None, backup=None,
     timestamp=None, nonce=None, server="reports.example.org",
+    encoding="", idempotency_key="",
 ):
     timestamp = str(int(time.time() if timestamp is None else timestamp))
     nonce = nonce or secrets.token_hex(16)
-    text = device_identity.signed_text(body, serial, timestamp, nonce, server)
+    if certificate is None:
+        name, der = "X-Device-Key", public_der(key)
+    else:
+        name, der = "X-Device-Certificate", certificate.public_bytes(serialization.Encoding.DER)
+    backup_der = None if backup is None else public_der(backup)
+    text = device_identity.signed_text(
+        body, serial, timestamp, nonce, server, der, backup_der, encoding, idempotency_key
+    )
     headers = {
         "X-Device-Serial": serial,
         "X-Device-Timestamp": timestamp,
         "X-Device-Nonce": nonce,
         "X-Device-Server": server,
         "X-Device-Signature": b64(sign(key, text)),
+        name: b64(der),
     }
-    if certificate is None:
-        headers["X-Device-Key"] = b64(public_der(key))
-    else:
-        headers["X-Device-Certificate"] = b64(certificate.public_bytes(serialization.Encoding.DER))
     if backup is not None:
+        headers["X-Device-Backup-Key"] = b64(backup_der)
         headers["X-Device-Backup-Signature"] = b64(sign(backup, text))
-        if backup_certificate is None:
-            headers["X-Device-Backup-Key"] = b64(public_der(backup))
-        else:
-            headers["X-Device-Backup-Certificate"] = b64(
-                backup_certificate.public_bytes(serialization.Encoding.DER)
-            )
+    if encoding:
+        headers["Content-Encoding"] = encoding
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
     return headers
