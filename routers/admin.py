@@ -22,6 +22,8 @@ from dependencies import (
     load_sql, logger,
     verify_authentication,
 )
+import device_identity
+from routers.device_credentials import forget_serial
 
 router = APIRouter(tags=["admin"])
 
@@ -57,18 +59,18 @@ def archive_device(serial_number: str):
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-        
+
         # Check if device exists
         check_query = load_sql("admin/check_device_archived")
         cursor.execute(check_query, {"serial_number": serial_number})
-        
+
         device_row = cursor.fetchone()
         if not device_row:
             conn.close()
             raise HTTPException(status_code=404, detail=f"Device {serial_number} not found")
-        
+
         device_id, currently_archived = device_row
-        
+
         # Check if already archived
         if currently_archived:
             conn.close()
@@ -79,7 +81,7 @@ def archive_device(serial_number: str):
                 "archived": True,
                 "timestamp": datetime.now(timezone.utc).isoformat()
             }
-        
+
         # Archive the device
         archive_query = load_sql("admin/archive_device")
         now = datetime.now(timezone.utc)
@@ -88,13 +90,13 @@ def archive_device(serial_number: str):
             "archived_at": now,
             "updated_at": now
         })
-        
+
         conn.commit()
         conn.close()
         invalidate_caches()
-        
+
         logger.info(f"[SUCCESS] Archived device: {serial_number}")
-        
+
         return {
             "success": True,
             "message": f"Device {serial_number} has been archived",
@@ -103,7 +105,7 @@ def archive_device(serial_number: str):
             "archivedAt": now.isoformat(),
             "timestamp": now.isoformat()
         }
-        
+
     except HTTPException:
         raise
     except Exception as e:
@@ -128,18 +130,18 @@ def unarchive_device(serial_number: str):
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-        
+
         # Check if device exists
         check_query = load_sql("admin/check_device_archived")
         cursor.execute(check_query, {"serial_number": serial_number})
-        
+
         device_row = cursor.fetchone()
         if not device_row:
             conn.close()
             raise HTTPException(status_code=404, detail=f"Device {serial_number} not found")
-        
+
         device_id, currently_archived = device_row
-        
+
         # Check if not archived
         if not currently_archived:
             conn.close()
@@ -150,7 +152,7 @@ def unarchive_device(serial_number: str):
                 "archived": False,
                 "timestamp": datetime.now(timezone.utc).isoformat()
             }
-        
+
         # Unarchive the device
         unarchive_query = load_sql("admin/unarchive_device")
         now = datetime.now(timezone.utc)
@@ -158,13 +160,13 @@ def unarchive_device(serial_number: str):
             "serial_number": serial_number,
             "updated_at": now
         })
-        
+
         conn.commit()
         conn.close()
         invalidate_caches()
-        
+
         logger.info(f"[SUCCESS] Unarchived device: {serial_number}")
-        
+
         return {
             "success": True,
             "message": f"Device {serial_number} has been unarchived",
@@ -172,7 +174,7 @@ def unarchive_device(serial_number: str):
             "archived": False,
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
-        
+
     except HTTPException:
         raise
     except Exception as e:
@@ -215,21 +217,21 @@ def delete_device(serial_number: str, confirm: bool = Query(False)):
                 status_code=400,
                 detail="Deletion requires confirmation. Add ?confirm=true to the request. WARNING: This permanently deletes all device data!"
             )
-        
+
         conn = get_db_connection()
         cursor = conn.cursor()
-        
+
         # Check if device exists and get details for logging
         check_query = load_sql("admin/get_device_for_delete")
         cursor.execute(check_query, {"serial_number": serial_number})
-        
+
         device_row = cursor.fetchone()
         if not device_row:
             conn.close()
             raise HTTPException(status_code=404, detail=f"Device {serial_number} not found")
-        
+
         device_id, device_uuid, device_name, is_archived = device_row
-        
+
         # Get module counts for logging
         module_counts = {}
 
@@ -240,7 +242,7 @@ def delete_device(serial_number: str, confirm: bool = Query(False)):
                 module_counts[table] = count_result[0] if count_result else 0
             except Exception:
                 module_counts[table] = 0
-        
+
         # Get event count
         cursor.execute("SELECT COUNT(*) FROM events WHERE device_id = %s", (device_id,))
         event_count_result = cursor.fetchone()
@@ -272,17 +274,41 @@ def delete_device(serial_number: str, confirm: bool = Query(False)):
         cursor.execute("""
             DELETE FROM devices
             WHERE serial_number = %s OR id = %s
+            RETURNING serial_number
         """, (serial_number, serial_number))
 
-        deleted_count = cursor.rowcount
+        deleted = cursor.fetchall()
+        deleted_count = len(deleted)
+
+        # A deleted device that comes back starts over, with no key on record.
+        # Another row spelling the same serial number still relies on its keys.
+        # The keys never cost the delete.
+        if device_identity.enabled():
+            cursor.execute("SAVEPOINT device_keys")
+            try:
+                for serial in {device_identity.normalize_serial(row[0]) for row in deleted}:
+                    cursor.execute(
+                        "SELECT 1 FROM devices "
+                        f"WHERE {device_identity.serial_sql('serial_number')} = %s LIMIT 1",
+                        (serial,),
+                    )
+                    if cursor.fetchone() is None:
+                        forget_serial(cursor, serial)
+                cursor.execute("RELEASE SAVEPOINT device_keys")
+            except Exception as error:
+                cursor.execute("ROLLBACK TO SAVEPOINT device_keys")
+                logger.error(
+                    f"[DEVICE-KEY] The keys of deleted device {serial_number} "
+                    f"could not be forgotten: {error}"
+                )
 
         conn.commit()
         conn.close()
         invalidate_caches()
-        
+
         if deleted_count == 0:
             raise HTTPException(status_code=404, detail=f"Device {serial_number} not found")
-        
+
         logger.warning(f"DELETED device: {serial_number} (UUID: {device_uuid}, Name: {device_name})")
         logger.warning(f"   - Archived status: {is_archived}")
         logger.warning(f"   - Events deleted: {events_deleted}")
@@ -305,7 +331,7 @@ def delete_device(serial_number: str, confirm: bool = Query(False)):
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "warning": "This data cannot be recovered"
         }
-        
+
     except HTTPException:
         raise
     except Exception as e:
@@ -1607,15 +1633,15 @@ def debug_database():
     try:
         conn = get_db_connection()
         cursor = conn.cursor()
-        
+
         diagnostics = {}
-        
+
         # 1. Check for duplicate records in module tables (MAJOR ISSUE)
         module_tables = ['inventory', 'system', 'hardware', 'applications', 'network', 
                         'security', 'profiles', 'installs', 'management', 'displays', 'printers', 'peripherals', 'identity']
         duplicates = {}
         total_duplicate_rows = 0
-        
+
         for table in module_tables:
             try:
                 # Each device should have ONLY ONE record per module table
@@ -1647,10 +1673,10 @@ def debug_database():
                     }
             except Exception as e:
                 duplicates[table] = {"error": str(e)}
-        
+
         diagnostics["duplicates"] = duplicates
         diagnostics["totalExcessRows"] = total_duplicate_rows
-        
+
         # 2. Check for orphaned module records (device doesn't exist)
         orphaned = {}
         total_orphaned = 0
@@ -1668,10 +1694,10 @@ def debug_database():
                     total_orphaned += orphan_count
             except Exception:
                 pass
-        
+
         diagnostics["orphanedRecords"] = orphaned
         diagnostics["totalOrphanedRecords"] = total_orphaned
-        
+
         # 3. Check events table - should we have retention policy?
         # Guarded like the per-table stages above: a slow scan degrades this
         # section instead of failing the whole diagnostic with a 500.
@@ -1685,7 +1711,7 @@ def debug_database():
             }
         except Exception as e:
             diagnostics["events"] = {"error": str(e)}
-        
+
         # 4. Table sizes (guarded: degrade instead of 500 on slow stats)
         try:
             cursor.execute("""
@@ -1712,25 +1738,25 @@ def debug_database():
             diagnostics["tableSizes"] = table_sizes
         except Exception as e:
             diagnostics["tableSizes"] = {"error": str(e)}
-        
+
         # 5. Cleanup recommendations
         recommendations = []
         if total_duplicate_rows > 0:
             recommendations.append(f"DELETE {total_duplicate_rows} duplicate rows from module tables (each device should have 1 record per module)")
         if total_orphaned > 0:
             recommendations.append(f"DELETE {total_orphaned} orphaned records (devices no longer exist)")
-        
+
         diagnostics["recommendations"] = recommendations
         diagnostics["potentialStorageSavings"] = f"~{total_duplicate_rows + total_orphaned} records can be safely removed"
-        
+
         conn.close()
-        
+
         return {
             "database": "connected",
             "diagnostics": diagnostics,
             "timestamp": datetime.now(timezone.utc).isoformat()
         }
-        
+
     except Exception as e:
         logger.error(f"Database diagnostic failed: {e}")
         raise HTTPException(status_code=500, detail=f"Database diagnostic failed: {str(e)}")

@@ -85,6 +85,17 @@ The secret stays accepted by default. To replace it:
 
 To go back, set `ALLOW_INTERNAL_SECRET=true` (or remove it) and remove `AZURE_AD_API_SCOPE` from the dashboard.
 
+## Signed reports
+
+Optional and off by default: each device signs its reports with its own key, so the shared passphrase alone no longer says which device is reporting. See [Signed reports](wiki/Device-Credentials.md) for the stages, settings and admin calls.
+
+Limits:
+
+- With `DEVICE_SERVER_NAMES` unset, a signed report can be passed on to another server.
+- A trust entry without a tenant requirement accepts any tenant of a shared CA.
+- Only reports are signed; other writes the passphrase allows are not.
+- Nothing is protected under `off` or `record`.
+
 ## Dashboard insights
 
 The dashboard's insight cards come from small cached endpoints, one per card, so a client can request them all at once and draw each card as soon as it arrives. Each card answers one question with a few counts and short top-N lists, so no client downloads a bulk report to draw one. The cards are `installHealth`, `managementToolLogs`, `checkinGaps`, `rebootDebt`, `protectionGaps`, `storage`, `updateDebt`, `softwareRisk`, `expiringCertificates`, `directoryServices`, `userAccounts`, `connectivityProblems` and `appUsage`. The old names `managementToolErrors` (for `managementToolLogs`) and `osCurrency` (for `updateDebt`) still answer for one release. Update Debt is OS Currency plus the devices with pending and deferred updates; Reboot Debt counts uptime only. Request one card for one platform:

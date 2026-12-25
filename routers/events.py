@@ -11,12 +11,13 @@ import zlib
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 
 from starlette.requests import ClientDisconnect
 
+import device_identity
 from install_status import (
     install_issue_counts as _install_issue_counts,
     run_event_is_moot as _run_event_is_moot,
@@ -801,8 +802,10 @@ def get_event_payload(event_id: int):
         logger.error(f"Failed to get event payload: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to retrieve event payload: {str(e)}")
 
-@router.post("/events", dependencies=[Depends(verify_authentication)], tags=["events"])
-async def submit_events(request: Request):
+@router.post("/events", tags=["events"])
+async def submit_events(
+    request: Request, auth: dict = Depends(verify_authentication), response: Response = None
+):
     """
     Submit device events and unified module data.
     
@@ -1021,6 +1024,65 @@ async def submit_events(request: Request):
         # upserts can safely repeat. Usage totals accumulate, so they carry a
         # marker of their own (see USAGE_MARKER_PREFIX).
         idempotency_key = (request.headers.get("Idempotency-Key") or "")[:200]
+
+        # A signed report's key must belong to this serial. Decided, and
+        # committed, before anything is written, replays included. In record the
+        # report goes in as it would without signing, whatever happens here.
+        verdict = None
+        if device_identity.enabled():
+            try:
+                # Only where signing can refuse, or a signature is all the
+                # request has, does it choose the serial number's spelling.
+                if device_identity.may_refuse() or auth["method"] == "device_signature":
+                    serial_number = device_identity.canonical_serial(cursor, serial_number)
+                verdict = device_identity.admit(
+                    cursor, request.headers, raw_body, serial_number, auth["method"]
+                )
+                conn.commit()
+            except Exception as error:
+                if device_identity.may_refuse() or auth["method"] == "device_signature":
+                    raise
+                device_identity.log_failure(error)
+                verdict = None
+                try:
+                    conn.rollback()
+                except Exception:
+                    conn.close()
+                    conn = get_db_connection()
+                cursor = conn.cursor()
+
+        if verdict is not None:
+            alerts = [("device_key_changed", alert) for alert in verdict.alerts]
+            if verdict.replaced:
+                alerts.append(("device_key_replaced", verdict.replaced))
+            for reason, alert in alerts:
+                logger.warning(f"[DEVICE-KEY] {alert}")
+                record_ingest_failure(
+                    failure_type="device_key",
+                    reason=reason,
+                    status_code=verdict.rejected.status_code if verdict.rejected else 200,
+                    detail=alert,
+                    endpoint=request.url.path,
+                    client_ip=resolve_client_ip(request),
+                    user_agent=request.headers.get("user-agent"),
+                    identity=extract_ingest_identity(payload),
+                )
+            if verdict.rejected:
+                conn.close()
+                logger.warning(
+                    f"Refused report for {serial_number}: {verdict.rejected.reason}"
+                )
+                _reject_ingest(
+                    request, payload,
+                    reason=verdict.rejected.reason,
+                    status_code=verdict.rejected.status_code,
+                    detail=verdict.rejected.detail,
+                )
+            if verdict.replaced and response is not None:
+                response.headers[device_identity.RECORDED_HEADER] = device_identity.REPLACED_KEY
+            # One device cannot use up another's idempotency key.
+            if idempotency_key and device_identity.may_refuse():
+                idempotency_key = f"{serial_number}:{idempotency_key}"
 
         def acknowledge_replay():
             conn.rollback()
