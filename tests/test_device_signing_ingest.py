@@ -4,6 +4,7 @@ Runs only when TEST_DATABASE_URL is set; it makes a database of its own next to
 that one and drops it afterwards.
 """
 
+import datetime as dt
 import gzip
 import hashlib
 import json
@@ -498,3 +499,49 @@ def test_a_certificate_key_is_not_accepted_without_its_certificate(site, ca):
     site.configure("require", APPROVAL="first-use", TRUST_JSON="")
     assert site.send(name, key=agent, certificate=certificate).status_code == 403
     assert site.send(name, key=agent).status_code == 403
+
+
+@pytest.mark.parametrize("how", ["revoked", "expired"])
+def test_a_dead_certificates_key_is_no_good_bare_as_first_or_second_key(site, ca, how, tmp_path):
+    site.configure("require", APPROVAL="first-use")
+    name, agent, own = serial(), ec_key(), ec_key()
+    identity = f"id-{name}"
+    assert site.send(name, key=agent,
+                     certificate=make_certificate(ca, agent, identity)).status_code == 200
+    if how == "revoked":
+        site.admin("revoke", fingerprint=_fingerprint(agent))
+        dead = make_certificate(ca, agent, identity)
+    else:
+        dead = make_certificate(ca, agent, identity, start=-30, days=29)
+    assert site.send(name, key=agent, certificate=dead).status_code in (401, 403)
+    for passphrase in (True, False):
+        assert site.send(name, key=agent, passphrase=passphrase).status_code in (401, 403)
+        # As the second key it vouches for nothing.
+        assert site.send(name, key=own, backup=agent,
+                         passphrase=passphrase).status_code in (401, 403)
+    assert _fingerprint(own) not in {
+        k["fingerprint"] for k in site.keys(name) if k["status"] == "approved"}
+
+
+def test_a_self_made_key_is_not_accepted_inside_a_certificate_later(site, ca):
+    site.configure("require", APPROVAL="first-use")
+    name, own = serial(), ec_key()
+    assert site.send(name, key=own).status_code == 200
+    wrapped = make_certificate(ca, own, f"id-{name}")
+    assert site.send(name, key=own, certificate=wrapped).status_code == 403
+
+
+def test_a_client_that_cannot_sign_says_so(site):
+    site.configure("record")
+    name = serial()
+    assert site.send(name, headers={"X-Device-Problem": "no_key"}).status_code == 200
+    assert site.device(name)["lastProblem"] == "client_no_key"
+    assert site.send(name, key=ec_key(),
+                     headers={"X-Device-Problem": "untrusted_key_replaced"}).status_code == 200
+    assert site.device(name)["lastProblem"] == "client_untrusted_key_replaced"
+    assert site.send(name, headers={"X-Device-Problem": "<script>"}).status_code == 200
+    assert site.device(name)["lastProblem"] is None
+    site.configure("require")
+    refused = site.send(name, headers={"X-Device-Problem": "signing_failed"})
+    assert refused.status_code == 403 and "client_signing_failed" in refused.text
+    assert site.device(name)["lastProblem"] == "client_signing_failed"

@@ -64,7 +64,7 @@ A certificate must be in date, be marked for client authentication, and not be a
 - A device that signs with a certificate and its own key at once has both trusted, so it can fall back from one to the other. If only one of them is already trusted, it vouches for the other. A second key only counts beside a certificate.
 - Any other key for a serial number that already has or had one waits for an admin, and is listed under ingest failures as `device_key_changed`.
 - A key answers for one serial number only.
-- A key trusted through a certificate is accepted only with that certificate.
+- A key is accepted only in the form it was enrolled in: one trusted through a certificate needs that certificate, and a self-made key is not accepted inside a certificate later.
 
 **The limit of first use.** Until a device has signed, someone who holds the passphrase can sign for its serial number first. What stops that becoming enforcement: the real device's unsigned reports keep the count of days at zero, and once it starts signing, its competing claim holds enforcement back until an admin approves one of them (`contested` in the report). Under `require` the first key wins and the real device waits for approval. The same holder can delay enforcement of a device by sending unsigned or competing reports; both show in the report.
 
@@ -160,7 +160,7 @@ POST
 
 Because each key's hash is in the text, neither can be swapped, added or removed on the way. A second key is trusted only when the first signature names it and the second key has signed too.
 
-Every header the server acts on is covered: the certificate or key, the second key, the timestamp, nonce, server, serial number, `Content-Encoding` and `Idempotency-Key`. The two signature headers are the signatures themselves. `X-Device-Uuid`, `X-Device-Name`, `X-Platform` and `X-Client-Version` only label rejected check-ins in the failure list, and are not signed. The passphrase and API key headers authenticate on their own.
+Every header the server acts on is covered: the certificate or key, the second key, the timestamp, nonce, server, serial number, `Content-Encoding` and `Idempotency-Key`. The two signature headers are the signatures themselves. `X-Device-Uuid`, `X-Device-Name`, `X-Platform` and `X-Client-Version` only label rejected check-ins in the failure list, and are not signed. `X-Device-Problem` is also unsigned and only a label: a client that is set to sign and cannot (`no_key`, `signing_failed`), or that found a key somebody else had planted and replaced it (`untrusted_key_replaced`), says so, and the report shows it as the last problem. The passphrase and API key headers authenticate on their own.
 
 RSA signatures are PKCS #1 v1.5 with SHA-256; ECDSA signatures are SHA-256 in DER form. The algorithm follows from the key. A signature is accepted once, inside the clock window. It does not use TLS client certificates, so any reverse proxy or load balancer can stay in front; its request header limit must fit two certificates (8 KB per header line is enough), and it must pass the request body through unchanged.
 

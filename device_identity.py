@@ -63,6 +63,10 @@ SERVER_HEADER = "X-Device-Server"
 # Not signature headers, but the handler acts on them, so they are signed too.
 ENCODING_HEADER = "Content-Encoding"
 IDEMPOTENCY_HEADER = "Idempotency-Key"
+# A label a client adds when it could not sign as set up. Not signed, and like the
+# client version it grants and refuses nothing.
+PROBLEM_HEADER = "X-Device-Problem"
+_CLIENT_PROBLEMS = ("no_key", "signing_failed", "untrusted_key_replaced")
 
 _PROOF_HEADERS = (
     CERTIFICATE_HEADER, KEY_HEADER, SIGNATURE_HEADER,
@@ -635,15 +639,23 @@ class _Row(NamedTuple):
     status: str
     revoked: bool
     kind: str
+    expires_at: Optional[datetime]
+
+    def enrolled_as(self, kind: str) -> bool:
+        """A key counts only in the form it was enrolled in. A certificate's key
+        sent bare would skip the certificate's chain, dates and revocation."""
+        if kind == "key" and self.expires_at is not None:
+            return False
+        return self.kind == kind
 
 
 def _row(cursor, fingerprint: str) -> Optional[_Row]:
     cursor.execute(
-        "SELECT serial_number, status, revoked_at, kind FROM device_credentials WHERE fingerprint = %s",
+        "SELECT serial_number, status, revoked_at, kind, expires_at FROM device_credentials WHERE fingerprint = %s",
         (fingerprint,),
     )
     row = cursor.fetchone()
-    return _Row(row[0], row[1], row[2] is not None, row[3]) if row else None
+    return _Row(row[0], row[1], row[2] is not None, row[3], row[4]) if row else None
 
 
 def _exists(cursor, query: str, parameters: tuple) -> bool:
@@ -713,7 +725,7 @@ def _endorse(cursor, backup: Optional[Key], serial: str) -> None:
         return
     row = _row(cursor, backup.fingerprint)
     if row is not None:
-        if row.revoked or row.serial_number != serial or row.kind == "certificate":
+        if row.revoked or row.serial_number != serial or not row.enrolled_as(backup.kind):
             return
         if row.status == "approved":
             _touch(cursor, backup)
@@ -742,10 +754,10 @@ def _bind(cursor, proof: Proof, serial: str, has_credential: bool, alerts: List[
         raise CredentialRejected(
             "device_key_serial_mismatch", "This key belongs to another serial number."
         )
-    if row is not None and row.kind == "certificate" and key.kind != "certificate":
-        # Sent bare, it would skip the certificate's dates, issuer and revocation.
+    if row is not None and not row.enrolled_as(key.kind):
         raise CredentialRejected(
-            "device_certificate_required", "This key is trusted only with its certificate."
+            "device_key_kind_mismatch",
+            f"This key was enrolled as a {row.kind} and is accepted only as one.",
         )
     if _names_another_serial(key, serial):
         raise CredentialRejected(
@@ -768,7 +780,7 @@ def _bind(cursor, proof: Proof, serial: str, has_credential: bool, alerts: List[
         if (
             second is not None
             and not second.revoked
-            and second.kind == "key"
+            and second.enrolled_as(backup.kind)
             and second.status == "approved"
             and second.serial_number == serial
         ):
@@ -846,7 +858,10 @@ def may_authenticate(cursor, proof: Proof) -> bool:
         return True
     row = _row(cursor, proof.primary.fingerprint)
     return (
-        row is not None and row.kind == "key" and row.status == "approved" and not row.revoked
+        row is not None
+        and row.enrolled_as(proof.primary.kind)
+        and row.status == "approved"
+        and not row.revoked
     )
 
 
@@ -947,8 +962,11 @@ def admit(cursor, headers, body: bytes, serial_number: str, method: str) -> Verd
         except CredentialRejected as rejected:
             problem = rejected
 
+    said = (headers.get(PROBLEM_HEADER) or "").strip()
+    said = f"client_{said}" if said in _CLIENT_PROBLEMS else None
+
     if signed:
-        _record(cursor, serial, True, "signature", None)
+        _record(cursor, serial, True, "signature", said)
         return Verdict(None, alerts)
 
     if enforced or not has_credential:
@@ -958,11 +976,16 @@ def admit(cursor, headers, body: bytes, serial_number: str, method: str) -> Verd
         cursor.execute(
             "UPDATE device_auth_state SET last_problem = %s, last_problem_at = NOW() "
             "WHERE serial_number = %s",
-            (rejected.reason, serial),
+            (said or rejected.reason, serial),
         )
+        if said:
+            rejected = CredentialRejected(
+                rejected.reason, f"{rejected.detail} The client reported {said}.",
+                rejected.status_code,
+            )
         return Verdict(rejected, alerts)
 
-    _record(cursor, serial, False, method, problem.reason if problem else None)
+    _record(cursor, serial, False, method, said or (problem.reason if problem else None))
     return Verdict(None, alerts)
 
 
