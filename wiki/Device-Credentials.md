@@ -57,6 +57,7 @@ One entry per issuer. Nothing is built in.
   - **With it, revocation fails closed.** Every CA in the entry needs a list it signed, or the API does not start. A certificate is refused when it is on the list, and also (`device_revocation_unavailable`) while there is no list signed by its CA that is still current: the file is gone or unreadable, the signature is bad, or the list's next update time has passed. Under `record` this only shows as the device's last problem. Publish a new list well before the old one expires, or enforced devices stop reporting.
   - **Without it, nothing is checked against the CA.** A certificate stays good until it expires, and `revoke` is how to stop one sooner.
   - A CA listed only so that it can be retired needs a list too.
+  - Give complete lists. A delta or partitioned list is refused.
 
 A certificate must be in date, be marked for client authentication, and not be a CA. Keys may be RSA of 2048 to 4096 bits or ECDSA P-256.
 
@@ -67,6 +68,8 @@ A certificate must be in date, be marked for client authentication, and not be a
 - A device that signs with a certificate and its own key at once has both trusted, so it can fall back from one to the other. If only one of them is already trusted, it vouches for the other. A second key only counts beside a certificate.
 - Any other key for a serial number that already has or had one waits for an admin, and is listed under ingest failures as `device_key_changed`.
 - A key answers for one serial number only.
+- A key that comes back in a certificate naming another identity is refused (`device_identity_changed`); release the serial number to enroll it again. Renaming a trust entry or changing its `identity` field does this to every certificate enrolled under it.
+- A certificate that has been replaced by a renewal does not take its place back.
 - A key is accepted only in the form it was enrolled in: one trusted through a certificate needs that certificate, and a self-made key is not accepted inside a certificate later.
 
 **The limit of first use.** Until a device has signed, someone who holds the passphrase can sign for its serial number first. What stops that becoming enforcement: the real device's unsigned reports keep the count of days at zero, and once it starts signing, its competing claim holds enforcement back until an admin approves one of them (`contested` in the report). Under `require` the first key wins and the real device waits for approval. The same holder can delay enforcement of a device by sending unsigned or competing reports; both show in the report.
@@ -92,7 +95,7 @@ All under `/api/v1/admin/device-credentials`, needing an admin sign-in or admin 
 | `POST /revoke` `{"fingerprint"}` or `{"serialNumber"}`, optional `reason` | Stop trusting that key, and every key it endorsed, and every key those endorsed. The answer lists them (`alsoRevoked`) and what the serial number still trusts (`stillApproved`). Takes effect on the next report. An enforced serial number stays enforced. |
 | `POST /release` `{"serialNumber"}` | Forget the serial number's keys and history. Revoked keys stay revoked. |
 
-A key trusted on another key's word (a second key, or a certificate its device's own key vouched for) is revoked with that key, whether an admin revokes it or its CA's revocation list does. A renewed certificate from the same issuer with the same identity stands on the CA's word, and takes over the keys the old one endorsed, so revoking a superseded certificate does not cost them. After a suspected compromise, check `stillApproved` or revoke by serial number.
+A key trusted on another key's word (a second key, or a certificate its device's own key vouched for) is revoked with that key, whether an admin revokes it or its CA's revocation list does. A renewed certificate from the same issuer with the same identity stands on the CA's word, and takes over the keys the old one endorsed, so revoking a superseded certificate does not cost them. A key that was vouched for by a certificate is also refused while that certificate's CA cannot be checked: the CA is no longer listed or is out of date, or its revocation list is not current. Approving the key makes it stand on the admin's word instead. A certificate that has expired drops off most revocation lists, so revoke by hand a key whose voucher you no longer trust. After a suspected compromise, check `stillApproved` or revoke by serial number.
 
 A retired device should be archived or revoked. Where certificates carry no revocation address, `revoke` is the only revocation the server knows of.
 

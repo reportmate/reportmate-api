@@ -733,3 +733,73 @@ def test_only_a_kept_label_is_answered_as_recorded(site):
     site.configure("require", APPROVAL="first-use")
     refused = site.send(serial(), headers={"X-Device-Problem": "untrusted_key_replaced"})
     assert refused.status_code == 403 and recorded not in refused.headers
+
+
+def test_a_renewed_certificate_stays_in_the_revocation_tree(site, ca):
+    site.configure("require", APPROVAL="first-use")
+    name, first, own = serial(), ec_key(), ec_key()
+    later, renewed = ec_key(), ec_key()
+    certificate = make_certificate(ca, first, f"id-{name}")
+    assert site.send(name, key=first, certificate=certificate, backup=own).status_code == 200
+    second = make_certificate(ca, later, f"new-{name}")
+    assert site.send(name, key=later, certificate=second, backup=own).status_code == 200
+    third = make_certificate(ca, renewed, f"new-{name}")
+    assert site.send(name, key=renewed, certificate=third).status_code == 200
+
+    site.admin("revoke", fingerprint=_fingerprint(first))
+    assert _fingerprint(renewed) in _revoked(site, name)
+    assert site.send(name, key=renewed, certificate=third).status_code == 403
+
+
+def test_a_voucher_whose_issuer_is_gone_vouches_for_nothing(site, ca):
+    site.configure("require", APPROVAL="first-use")
+    name, first, own = serial(), ec_key(), ec_key()
+    certificate = make_certificate(ca, first, f"id-{name}")
+    assert site.send(name, key=first, certificate=certificate, backup=own).status_code == 200
+    site.configure("require", APPROVAL="first-use", TRUST_JSON=trust_json(make_ca("Other CA")))
+
+    assert site.send(name, key=own).status_code == 403
+    assert reason(site, name) == "device_certificate_untrusted"
+    assert site.admin("approve", fingerprint=_fingerprint(own)).status_code == 200
+    assert site.send(name, key=own).status_code == 200
+
+
+def test_the_same_key_cannot_take_on_another_identity(site, ca):
+    site.configure("require")
+    name, other, key, theirs = serial(), serial(), ec_key(), ec_key()
+    certificate = make_certificate(ca, key, f"id-{name}")
+    assert site.send(name, key=key, certificate=certificate).status_code == 200
+    taken = make_certificate(ca, theirs, f"id-{other}")
+    assert site.send(other, key=theirs, certificate=taken).status_code == 200
+
+    for identity, expected in ((f"new-{name}", "device_identity_changed"),
+                               (f"id-{other}", "device_identity_in_use")):
+        changed = make_certificate(ca, key, identity)
+        assert site.send(name, key=key, certificate=changed).status_code == 403
+        assert reason(site, name) == expected
+    assert [k["identity"] for k in site.keys(name)] == [f"id-{name}"]
+
+
+def test_a_replaced_certificate_does_not_renew_its_way_back(site, ca):
+    site.configure("require")
+    name, old, new = serial(), ec_key(), ec_key()
+    first = make_certificate(ca, old, f"id-{name}")
+    second = make_certificate(ca, new, f"id-{name}")
+    assert site.send(name, key=old, certificate=first).status_code == 200
+    assert site.send(name, key=new, certificate=second).status_code == 200
+    assert site.send(name, key=old, certificate=first).status_code == 403
+    assert site.send(name, key=new, certificate=second).status_code == 200
+
+
+def test_an_admin_cannot_approve_an_identity_bound_elsewhere(site, ca):
+    site.configure("require")
+    name, other, key, theirs = serial(), serial(), ec_key(), ec_key()
+    assert site.send(name, key=key, certificate=make_certificate(ca, key, "shared-" + name)).status_code == 200
+    assert site.admin("release", serialNumber=name).status_code == 200
+    taken = make_certificate(ca, theirs, "shared-" + name)
+    assert site.send(other, key=theirs, certificate=taken).status_code == 200
+    site.query(
+        "INSERT INTO device_credentials (fingerprint, serial_number, kind, identity, issuer) "
+        "VALUES (%s, %s, 'certificate', %s, 'test-ca')",
+        _fingerprint(key), name, "shared-" + name)
+    assert site.admin("approve", fingerprint=_fingerprint(key)).status_code == 409

@@ -265,6 +265,18 @@ def test_every_ca_of_an_entry_needs_a_list_it_signed(configure, ca, tmp_path):
     assert verify(signed_headers(BODY, SERIAL, private, make_certificate(other, private, "d")))
 
 
+def test_a_partial_list_is_not_taken_for_the_whole_one(configure, ca, tmp_path):
+    crl = (x509.CertificateRevocationListBuilder()
+           .issuer_name(ca[1].subject)
+           .last_update(now()).next_update(now() + dt.timedelta(days=1))
+           .add_extension(x509.DeltaCRLIndicator(1), critical=True)
+           .sign(ca[0], hashes.SHA256()))
+    path = tmp_path / "delta.crl"
+    path.write_bytes(crl.public_bytes(serialization.Encoding.PEM))
+    with pytest.raises(RuntimeError, match="partial revocation list"):
+        configure(TRUST_JSON=trust_json(ca, revocation_list=str(path)))
+
+
 def test_two_cas_of_one_name_each_have_their_own_list(configure, tmp_path):
     old, new = make_ca(), make_ca()
     lists = [write_crl(tmp_path / "old.crl", old), write_crl(tmp_path / "new.crl", new)]

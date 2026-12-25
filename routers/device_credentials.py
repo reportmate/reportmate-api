@@ -176,6 +176,20 @@ def approve_credential(body: ApproveRequest, auth: dict = Depends(require_admin_
             raise HTTPException(status_code=404, detail="No key with that fingerprint")
         serial = row[0]
         cursor.execute(
+            "SELECT 1 FROM device_credentials k JOIN device_credentials o "
+            "ON o.issuer = k.issuer AND o.identity = k.identity "
+            "AND o.serial_number <> k.serial_number "
+            "WHERE k.fingerprint = %s AND k.kind = 'certificate' "
+            "AND o.status = 'approved' AND o.revoked_at IS NULL",
+            (fingerprint,),
+        )
+        if cursor.fetchone():
+            raise HTTPException(
+                status_code=409,
+                detail="The certificate's identity is bound to another serial number; "
+                       "revoke or release that one first",
+            )
+        cursor.execute(
             "UPDATE device_credentials SET status = 'approved', approved_at = NOW(), "
             "approved_by = %s, revoked_at = NULL, revoked_reason = NULL, endorsed_by = NULL "
             "WHERE fingerprint = %s",

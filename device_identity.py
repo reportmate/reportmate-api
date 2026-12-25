@@ -274,8 +274,28 @@ def _revocation_lists(path: str) -> list:
         lists = [x509.load_der_x509_crl(data)]
     if not lists:
         raise ValueError(f"{path} holds no revocation list")
+    for crl in lists:
+        _refuse_partial_list(path, crl)
     _crl_cache[path] = (stamp, lists)
     return lists
+
+
+def _refuse_partial_list(path: str, crl) -> None:
+    """A delta or partitioned list leaves certificates out, and reading one as
+    the whole list would call them good."""
+    for extension in crl.extensions:
+        value = extension.value
+        if isinstance(value, x509.DeltaCRLIndicator) or (
+            isinstance(value, x509.IssuingDistributionPoint)
+            and (
+                value.only_contains_user_certs
+                or value.only_contains_ca_certs
+                or value.only_contains_attribute_certs
+                or value.only_some_reasons
+                or value.indirect_crl
+            )
+        ):
+            raise ValueError(f"{path} holds a partial revocation list; give the complete one")
 
 
 def _lists_signed_by(trust: Trust, authority) -> list:
@@ -309,7 +329,7 @@ def _check_revocation(trust: Trust, authority, cert_serial: int, now: datetime) 
         return
     try:
         lists = _lists_signed_by(trust, authority)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, TypeError) as error:
         logger.error("[DEVICE-KEY] A revocation list could not be used: %s", error)
         lists = []
     if any(crl.get_revoked_certificate_by_serial_number(cert_serial) for crl in lists):
@@ -782,33 +802,51 @@ def _revoked_at_source(cursor, fingerprint: str, cert_serial: str) -> None:
 
 
 def _check_endorsers(cursor, row: _Row) -> None:
-    """A key trusted on another certificate's word is only as good as that
-    certificate, which the device may never present again."""
+    """A key trusted on another key's word is only as good as that key, and as
+    the certificate it came in, which the device may never present again.
+    Refuses whenever that cannot be established. A key with no endorser, which
+    includes every key an admin approved, is not affected."""
     now = datetime.now(timezone.utc)
     seen = set()
     fingerprint = row.endorsed_by
     while fingerprint and fingerprint not in seen:
         seen.add(fingerprint)
         endorser = _row(cursor, fingerprint)
-        if endorser is None:
-            return
-        for trust in _trust:
-            if trust.name != endorser.issuer or not endorser.cert_serial:
-                continue
-            for authority in trust.certificates:
-                if _authority_id(authority) != endorser.cert_ca:
-                    continue
-                try:
-                    _check_revocation(trust, authority, int(endorser.cert_serial, 16), now)
-                except CredentialRejected as rejected:
-                    if rejected.reason != "device_certificate_revoked":
-                        raise
-                    revoke_keys(cursor, "fingerprint", fingerprint, _CRL_REASON)
-                    raise CredentialRejected(
-                        "device_key_revoked",
-                        "The certificate that vouched for this key has been revoked.",
-                    )
+        if endorser is None or endorser.revoked:
+            raise CredentialRejected(
+                "device_key_revoked", "The key that vouched for this one is no longer trusted."
+            )
+        if endorser.kind == "certificate":
+            try:
+                _check_recorded_certificate(endorser, now)
+            except CredentialRejected as rejected:
+                if rejected.reason != "device_certificate_revoked":
+                    raise
+                revoke_keys(cursor, "fingerprint", fingerprint, _CRL_REASON)
+                raise CredentialRejected(
+                    "device_key_revoked",
+                    "The certificate that vouched for this key has been revoked.",
+                )
         fingerprint = endorser.endorsed_by
+
+
+def _check_recorded_certificate(row: _Row, now: datetime) -> None:
+    """Whether the CA of a certificate on record is still listed, in date, and
+    has not revoked it."""
+    for trust in _trust:
+        if trust.name != row.issuer or not row.cert_serial:
+            continue
+        for authority in trust.certificates:
+            if (
+                _authority_id(authority) == row.cert_ca
+                and authority.not_valid_before_utc <= now <= authority.not_valid_after_utc
+            ):
+                _check_revocation(trust, authority, int(row.cert_serial, 16), now)
+                return
+    raise CredentialRejected(
+        "device_certificate_untrusted",
+        "The issuer of the certificate that vouched for this key is not listed.",
+    )
 
 
 def _exists(cursor, query: str, parameters: tuple) -> bool:
@@ -874,9 +912,14 @@ def _touch(cursor, key: Key) -> None:
     cursor.execute(
         "UPDATE device_credentials SET last_seen_at = NOW(), "
         "expires_at = COALESCE(%s, expires_at), subject = COALESCE(%s, subject), "
+        # One certificate's facts, all together; a bare key brings none.
+        "issuer = COALESCE(%s, issuer), identity = COALESCE(%s, identity), "
         "cert_serial = COALESCE(%s, cert_serial), cert_ca = COALESCE(%s, cert_ca) "
         "WHERE fingerprint = %s",
-        (key.expires_at, key.subject, key.cert_serial, key.cert_ca, key.fingerprint),
+        (
+            key.expires_at, key.subject, key.issuer, key.identity, key.cert_serial,
+            key.cert_ca, key.fingerprint,
+        ),
     )
 
 
@@ -894,10 +937,15 @@ def _endorse(cursor, primary: Key, backup: Optional[Key], serial: str) -> None:
             # A renewed certificate takes over from the one it renews, so that
             # revoking the old one as superseded does not take this key with it.
             endorser = row.endorsed_by and _row(cursor, row.endorsed_by)
+            current = _row(cursor, primary.fingerprint)
             if (
                 endorser
+                and current
                 and primary.kind == "certificate"
                 and (endorser.issuer, endorser.identity) == (primary.issuer, primary.identity)
+                # A renewal stands where the old one stood. Anything else
+                # would tie the keys into a loop.
+                and current.endorsed_by == endorser.endorsed_by
             ):
                 cursor.execute(
                     "UPDATE device_credentials SET endorsed_by = %s WHERE fingerprint = %s",
@@ -907,6 +955,15 @@ def _endorse(cursor, primary: Key, backup: Optional[Key], serial: str) -> None:
     if _names_another_serial(backup, serial) or _identity_taken(cursor, backup, serial):
         return
     _approve(cursor, backup, serial, "endorsed", primary.fingerprint)
+
+
+def _refuse_taken_identity(cursor, key: Key, serial: str, alerts: List[str]) -> None:
+    if _identity_taken(cursor, key, serial):
+        alerts.append(f"A certificate identity already bound elsewhere reported as {serial}.")
+        raise CredentialRejected(
+            "device_identity_in_use",
+            "The certificate's identity is bound to another serial number.",
+        )
 
 
 def _bind(cursor, proof: Proof, serial: str, has_credential: bool, alerts: List[str]) -> None:
@@ -939,26 +996,37 @@ def _bind(cursor, proof: Proof, serial: str, has_credential: bool, alerts: List[
             "The certificate belongs to a different serial number than the report.",
         )
     if row is not None and row.status == "approved":
+        if key.kind == "certificate" and (key.issuer, key.identity) != (row.issuer, row.identity):
+            _refuse_taken_identity(cursor, key, serial, alerts)
+            alerts.append(f"The certificate identity for {serial} changed on the same key.")
+            raise CredentialRejected(
+                "device_identity_changed",
+                "The certificate names another device than the one this key was enrolled with. "
+                "Release the serial number to enroll it again.",
+            )
         _check_endorsers(cursor, row)
         _touch(cursor, key)
         _endorse(cursor, key, backup, serial)
         return
-    if _identity_taken(cursor, key, serial):
-        alerts.append(f"A certificate identity already bound elsewhere reported as {serial}.")
-        raise CredentialRejected(
-            "device_identity_in_use",
-            "The certificate's identity is bound to another serial number.",
-        )
+    _refuse_taken_identity(cursor, key, serial, alerts)
 
-    if key.kind == "certificate" and _exists(
-        cursor,
-        "serial_number = %s AND kind = 'certificate' AND issuer = %s AND identity = %s "
-        "AND status = 'approved' AND revoked_at IS NULL",
-        (serial, key.issuer, key.identity),
-    ):
-        _approve(cursor, key, serial, "renewal")
-        _endorse(cursor, key, backup, serial)
-        return
+    # A certificate that has been replaced does not renew its way back.
+    if key.kind == "certificate" and (row is None or row.status != "replaced"):
+        cursor.execute(
+            "SELECT fingerprint FROM device_credentials "
+            "WHERE serial_number = %s AND kind = 'certificate' AND issuer = %s "
+            "AND identity = %s AND status = 'approved' AND revoked_at IS NULL",
+            (serial, key.issuer, key.identity),
+        )
+        renewed = cursor.fetchone()
+        if renewed:
+            # The new certificate stands where the old one stood: it passes the
+            # same check and is revoked along with whatever vouched for that one.
+            old = _row(cursor, renewed[0])
+            _check_endorsers(cursor, old)
+            _approve(cursor, key, serial, "renewal", old.endorsed_by)
+            _endorse(cursor, key, backup, serial)
+            return
 
     if backup is not None:
         second = _row(cursor, backup.fingerprint)
