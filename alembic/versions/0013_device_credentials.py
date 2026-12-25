@@ -6,15 +6,15 @@ device's last accepted report authenticated, which is what says who still
 relies on the shared passphrase. Both stay empty unless DEVICE_CREDENTIALS is
 turned on.
 
-Revision ID: 0012
-Revises: 0011
+Revision ID: 0013
+Revises: 0012
 Create Date: 2026-12-24
 """
 
 from alembic import op
 
-revision = "0012"
-down_revision = "0011"
+revision = "0013"
+down_revision = "0012"
 branch_labels = None
 depends_on = None
 

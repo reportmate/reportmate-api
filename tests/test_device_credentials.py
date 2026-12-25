@@ -5,7 +5,9 @@ from datetime import datetime, timezone
 import pytest
 from fastapi.testclient import TestClient
 
+import dependencies
 import device_identity
+import oidc_auth
 import routers.events as events_router
 from main import app
 
@@ -335,3 +337,11 @@ def test_revoke(monkeypatch, body, rowcount, status):
     assert response.status_code == status
     if status == 200:
         assert conn.cur.queries[-1][1][1] in (FINGERPRINT, SERIAL)
+
+
+def test_a_refused_sign_in_token_is_not_replaced_by_the_certificate(monkeypatch, accept):
+    monkeypatch.setattr(oidc_auth, "oidc_enabled", lambda: True)
+    monkeypatch.setattr(dependencies, "verify_oidc_bearer", lambda *a, **k: None)
+    response, cursor = post(monkeypatch, {**cert_headers(), "Authorization": "Bearer not-a-token"})
+    assert response.status_code == 401
+    assert not cursor.queries
