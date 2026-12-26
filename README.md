@@ -198,6 +198,8 @@ PRs are welcome. First-time contributors get pinged by the CLA Assistant bot to 
 
 Development guide: [wiki](wiki/README.md)
 
+The [wiki](https://github.com/reportmate/reportmate-api/wiki) is published from the [`wiki/`](wiki) folder. Change a page there by pull request; edits made directly on the wiki are overwritten.
+
 ## The rest of the project
 
 - [`reportmate-app-web`](https://github.com/reportmate/reportmate-app-web) — Next.js dashboard (AGPL-3.0)
