@@ -20,8 +20,12 @@ DATABASE_URL=postgresql://reportmate:<password>@db.example.com:5432/reportmate
 REPORTMATE_PASSPHRASE=<fleet passphrase>
 ```
 
-Add `DB_SSL=false` only if your database does not speak TLS. Everything else
-is in [[Configuration]].
+The database server certificate is checked by default. Amazon RDS in the
+commercial regions and Azure Database for PostgreSQL need no setting; a private
+or self-signed certificate, a GovCloud RDS instance or a custom DNS alias needs
+one of the settings under [Database](Configuration#database). Add `DB_SSL=false`
+only if your database does not speak TLS. Everything else is in
+[[Configuration]].
 
 ## Compose
 

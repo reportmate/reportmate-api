@@ -6,6 +6,8 @@ import ssl
 
 import pytest
 
+import db_tls
+
 _ENV = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "alembic", "env.py")
 
 
@@ -13,12 +15,9 @@ def _connect_args():
     # env.py runs migrations when imported, so load only the pieces under test.
     tree = ast.parse(open(_ENV).read())
     keep = [
-        n
-        for n in tree.body
-        if (isinstance(n, ast.FunctionDef) and n.name == "_connect_args")
-        or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "_OFF")
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_connect_args"
     ]
-    scope = {"os": os, "ssl": ssl}
+    scope = {"db_tls": db_tls}
     exec(compile(ast.Module(body=keep, type_ignores=[]), _ENV, "exec"), scope)
     return scope["_connect_args"]()
 

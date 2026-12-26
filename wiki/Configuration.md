@@ -18,8 +18,17 @@ reachable — see the authentication table below.
 | Variable | Default | What it does |
 |---|---|---|
 | `DB_SSL` | `true` | TLS to PostgreSQL. Set to `false`, `0`, `no`, or `disable` for a local or in-cluster server with no TLS. |
+| `DB_SSL_VERIFY` | on | Checks the database server certificate and host name. Only `false`, `0`, `no`, or `disable` turns the check off; the connection stays encrypted. |
+| `DB_SSL_ROOT_CERT` | unset | Path to a CA bundle inside the container. When set, it is the only trust used for the database connection. |
 | `DB_POOL_MIN` | `2` | Connections the pool keeps cached. |
 | `DB_POOL_MAX` | `40` | Pool ceiling and maximum connections. Matched to Starlette's threadpool so every worker can hold one; lowering it below the threadpool size makes bursts queue. |
+
+The API's connections and the schema migrations read the same three `DB_SSL` settings. By default the certificate is checked against the system trust store and the Amazon RDS global bundle that the image carries:
+
+- Amazon RDS in the commercial regions and Azure Database for PostgreSQL need no setting.
+- A private or self-signed certificate, or RDS in the GovCloud regions, needs `DB_SSL_ROOT_CERT` set to the CA bundle that signed it, mounted into the container, or `DB_SSL_VERIFY=false`.
+- The host in `DATABASE_URL` must be a name the certificate covers. A custom DNS alias for the database fails that check even with `DB_SSL_ROOT_CERT`: use the name on the certificate, or set `DB_SSL_VERIFY=false`.
+- With `DB_SSL=false` there is no certificate to check.
 
 Each pooled connection gets `statement_timeout = 120s` and a 130-second socket
 timeout. Neither is configurable by environment variable.
