@@ -22,7 +22,19 @@ def assert_verifies(value):
     assert value.check_hostname is True
 
 
-def test_default_encrypts_without_checking_the_certificate():
+def test_default_verifies_the_server_certificate():
+    assert_verifies(context())
+
+
+@pytest.mark.parametrize("value", ["", "ture", "flase", "off ", "yes", "true"])
+def test_anything_but_an_opt_out_verifies(monkeypatch, value):
+    monkeypatch.setenv("DB_SSL_VERIFY", value)
+    assert_verifies(context())
+
+
+@pytest.mark.parametrize("value", ["false", "FALSE", "0", "no", "disable"])
+def test_an_explicit_opt_out_keeps_tls_without_checking(monkeypatch, value):
+    monkeypatch.setenv("DB_SSL_VERIFY", value)
     assert context() is True
 
 

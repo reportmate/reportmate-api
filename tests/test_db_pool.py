@@ -45,7 +45,7 @@ class TestParseDatabaseUrl:
         assert k["ssl_context"] is None
         monkeypatch.setenv("DB_SSL", "true")
         k = dependencies._parse_database_url("postgresql://u:p@h/db")
-        assert k["ssl_context"] is True
+        assert k["ssl_context"].check_hostname is True
 
 
 _TEST_DB = os.getenv("TEST_DATABASE_URL")
