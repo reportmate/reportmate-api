@@ -28,7 +28,7 @@ def test_baseline_renders_offline():
     sql = buf.getvalue()
     assert "usage_history" in sql
     assert "api_keys" in sql
-    assert "ALTER TABLE api_keys ADD COLUMN expires_at TIMESTAMPTZ" in sql
+    assert "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ" in sql
     assert "idempotency_keys" in sql
     assert "device_ingest_state" in sql
     assert "last_accepted_at" in sql
