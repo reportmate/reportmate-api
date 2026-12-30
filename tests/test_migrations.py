@@ -28,6 +28,7 @@ def test_baseline_renders_offline():
     sql = buf.getvalue()
     assert "usage_history" in sql
     assert "api_keys" in sql
+    assert "ALTER TABLE api_keys ADD COLUMN expires_at TIMESTAMPTZ" in sql
     assert "idempotency_keys" in sql
     assert "device_ingest_state" in sql
     assert "last_accepted_at" in sql
@@ -96,3 +97,35 @@ def test_upgrade_creates_app_tables_and_stamps_version(migrated):
     assert cur.fetchone()[0] == 6
     cur.close()
     conn.close()
+
+
+@integration
+def test_api_key_lookup_respects_expiry(migrated, monkeypatch):
+    from uuid import uuid4
+
+    from dependencies import get_api_key_record, get_db_connection
+    from migrations import run_migrations
+
+    monkeypatch.setattr("dependencies.DATABASE_URL", _TEST_DB)
+    run_migrations()
+    prefix = f"expiry-test-{uuid4()}"
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """INSERT INTO api_keys (id, client_id, key_hash, expires_at)
+            VALUES (%s, 'legacy', 'fixture', NULL),
+                   (%s, 'valid', 'fixture', NOW() + INTERVAL '1 day'),
+                   (%s, 'expired', 'fixture', NOW() - INTERVAL '1 day')""",
+            (prefix + "-legacy", prefix + "-valid", prefix + "-expired"),
+        )
+        conn.commit()
+
+        assert get_api_key_record(prefix + "-legacy")["client_id"] == "legacy"
+        assert get_api_key_record(prefix + "-valid")["client_id"] == "valid"
+        assert get_api_key_record(prefix + "-expired") is None
+    finally:
+        cursor.execute("DELETE FROM api_keys WHERE id IN (%s, %s, %s)",
+                       (prefix + "-legacy", prefix + "-valid", prefix + "-expired"))
+        conn.commit()
+        conn.close()
