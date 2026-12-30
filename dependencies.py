@@ -579,7 +579,7 @@ def parse_api_key(presented: str):
 
 
 def get_api_key_record(key_id: str):
-    """Look up an api_keys row by public id.
+    """Look up an unexpired api_keys row by public id.
 
     Returns ``{client_id, key_hash, scopes:list, active:bool}`` or None.
     Isolated so tests can monkeypatch the lookup without a database.
@@ -588,7 +588,8 @@ def get_api_key_record(key_id: str):
         conn = get_db_connection()
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT client_id, key_hash, scopes, active FROM api_keys WHERE id = %s",
+            "SELECT client_id, key_hash, scopes, active FROM api_keys WHERE id = %s "
+            "AND (expires_at IS NULL OR expires_at > statement_timestamp())",
             (key_id,),
         )
         row = cursor.fetchone()
@@ -627,8 +628,8 @@ def _touch_api_key_last_used(key_id: str) -> None:
 def verify_api_key(presented: str, client_host=None):
     """Validate an ``X-API-Key`` value. Returns an auth dict or None.
 
-    Constant-time hash comparison; rejects malformed, unknown, inactive, or
-    mismatched keys. The auth dict carries the key's scopes for enforcement.
+    Constant-time hash comparison; rejects malformed, unknown, inactive,
+    expired, or mismatched keys. The auth dict carries the key's scopes for enforcement.
     """
     parsed = parse_api_key(presented)
     if not parsed:

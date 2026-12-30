@@ -4,12 +4,15 @@ The database is mocked (CI has none) by monkeypatching the isolated lookup
 ``get_api_key_record`` and the best-effort ``_touch_api_key_last_used``.
 """
 
+from datetime import datetime, timedelta, timezone
 import re
+from unittest.mock import Mock
 
 import dependencies
 import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
+from routers import api_keys
 from dependencies import (
     _hash_secret,
     _required_scope,
@@ -290,3 +293,59 @@ def test_accepted_scopes_leave_other_mappings_alone():
     assert _accepted_scopes("GET", "/api/v1/devices") == ("read",)
     assert _accepted_scopes("POST", "/api/v1/events") == ("ingest",)
     assert _accepted_scopes("GET", "/api/v1/hardware") == ("read", "inventory_export")
+
+
+@pytest.fixture
+def key_admin(monkeypatch):
+    db = Mock()
+    monkeypatch.setattr(api_keys, "get_db_connection", lambda: db)
+    monkeypatch.setattr(api_keys, "audit_api_key", Mock())
+    app = FastAPI()
+    app.include_router(api_keys.router)
+    app.dependency_overrides[verify_authentication] = lambda: {"method": "admin"}
+    return TestClient(app), db
+
+
+@pytest.mark.parametrize("with_expiry", [False, True])
+def test_create_api_key_normalizes_and_persists_expiry(key_admin, with_expiry):
+    client, db = key_admin
+    payload = {"client_id": "example", "scopes": ["read"]}
+    expiration = None
+    if with_expiry:
+        future = datetime.now(timezone(timedelta(hours=2))) + timedelta(days=1)
+        payload["expires_at"] = future.isoformat()
+        expiration = future.astimezone(timezone.utc)
+
+    response = client.post("/admin/api-keys", json=payload)
+
+    assert response.status_code == 200
+    assert response.json()["expires_at"] == (expiration.isoformat() if with_expiry else None)
+    assert db.cursor.return_value.execute.call_args.args[1][-1] == expiration
+
+
+@pytest.mark.parametrize(
+    ("expiry", "status"),
+    [("2000-01-01T00:00:00Z", 400), ("2099-01-01T00:00:00", 422)],
+)
+def test_create_api_key_rejects_invalid_expiry(key_admin, expiry, status):
+    client, db = key_admin
+    response = client.post("/admin/api-keys", json={"client_id": "example", "expires_at": expiry})
+
+    assert response.status_code == status
+    db.cursor.assert_not_called()
+
+
+def test_list_api_keys_includes_expiry_without_returning_secret(key_admin):
+    client, db = key_admin
+    expiration = datetime.now(timezone.utc) + timedelta(days=1)
+    db.cursor.return_value.fetchall.return_value = [
+        ("example-id", "example", ["read"], True, None, "admin", None, expiration),
+    ]
+
+    response = client.get("/admin/api-keys")
+
+    assert response.status_code == 200
+    entry = response.json()["keys"][0]
+    assert entry["expires_at"] == expiration.isoformat()
+    assert "key" not in entry
+    assert "key_hash" not in entry

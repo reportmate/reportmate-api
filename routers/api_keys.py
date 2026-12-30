@@ -6,11 +6,12 @@ All routes live under ``/admin`` so the central scope gate in
 the internal secret; the shared passphrase cannot manage keys.
 """
 
+from datetime import datetime, timezone
 import json
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 from authz import actor_for
 from dependencies import (
@@ -34,6 +35,9 @@ class CreateApiKey(BaseModel):
         default_factory=lambda: ["read"],
         description="Subset of read/ingest/admin/usage_aggregate/inventory_export",
     )
+    expires_at: AwareDatetime | None = Field(
+        default=None, description="Optional future expiration with a timezone"
+    )
 
 
 def _actor(auth: dict) -> str:
@@ -56,20 +60,28 @@ def create_api_key(
     if not body.scopes:
         raise HTTPException(status_code=400, detail="At least one scope is required")
 
+    expires_at = body.expires_at
+    if expires_at is not None:
+        if expires_at <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=400, detail="API key expiration must be in the future")
+        expires_at = expires_at.astimezone(timezone.utc)
+    expiration = expires_at.isoformat() if expires_at is not None else None
+
     key_id, secret, full_key = generate_api_key()
     actor = _actor(auth)
 
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute(
-        "INSERT INTO api_keys (id, client_id, key_hash, scopes, created_by) "
-        "VALUES (%s, %s, %s, %s, %s)",
+        "INSERT INTO api_keys (id, client_id, key_hash, scopes, created_by, expires_at) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
         (
             key_id,
             body.client_id,
             _hash_secret(secret),
             json.dumps(body.scopes),
             actor,
+            expires_at,
         ),
     )
     conn.commit()
@@ -79,7 +91,7 @@ def create_api_key(
         key_id,
         "created",
         actor=actor,
-        detail={"client_id": body.client_id, "scopes": body.scopes},
+        detail={"client_id": body.client_id, "scopes": body.scopes, "expires_at": expiration},
     )
     logger.info(f"API key {key_id} created for '{body.client_id}' by {actor}")
 
@@ -87,6 +99,7 @@ def create_api_key(
         "id": key_id,
         "client_id": body.client_id,
         "scopes": body.scopes,
+        "expires_at": expiration,
         "key": full_key,
         "warning": "Store this key now -- it cannot be retrieved again.",
     }
@@ -98,7 +111,7 @@ def list_api_keys(auth: dict = Depends(verify_authentication)):
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT id, client_id, scopes, active, created_at, created_by, last_used "
+        "SELECT id, client_id, scopes, active, created_at, created_by, last_used, expires_at "
         "FROM api_keys ORDER BY created_at DESC"
     )
     rows = cursor.fetchall()
@@ -106,7 +119,7 @@ def list_api_keys(auth: dict = Depends(verify_authentication)):
 
     keys = []
     for row in rows:
-        kid, client_id, scopes, active, created_at, created_by, last_used = row
+        kid, client_id, scopes, active, created_at, created_by, last_used, expires_at = row
         if isinstance(scopes, str):
             try:
                 scopes = json.loads(scopes)
@@ -121,6 +134,7 @@ def list_api_keys(auth: dict = Depends(verify_authentication)):
                 "created_at": created_at.isoformat() if created_at else None,
                 "created_by": created_by,
                 "last_used": last_used.isoformat() if last_used else None,
+                "expires_at": expires_at.isoformat() if expires_at is not None else None,
             }
         )
     return {"keys": keys, "count": len(keys)}
